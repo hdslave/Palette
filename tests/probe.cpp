@@ -1,0 +1,575 @@
+// See docs/LICENSE.txt
+#include <clap/clap.h>
+#include <sixteen/sample-menu.h>
+#include <sixteen/screen.h>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <vector>
+#include <string>
+#include <atomic>
+#include <algorithm>
+#include <thread>
+#include <chrono>
+
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x);                                                            \
+            abort();                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+extern "C" __attribute__((used, noinline)) void bench_begin()
+{
+    asm volatile("nop" ::: "memory");
+}
+extern "C" __attribute__((used, noinline)) void bench_end()
+{
+    asm volatile("nop\nnop" ::: "memory");
+}
+using std::string;
+using std::vector;
+static clap_id suggested = CLAP_INVALID_ID;
+static bool offerControls = true;
+const clap_host_remote_controls_t controls = {[](const clap_host_t*) {},
+                                              [](const clap_host_t*, clap_id id) { suggested = id; }};
+clap_host_t host = {CLAP_VERSION_INIT,
+                    nullptr,
+                    "Studio",
+                    "Test",
+                    "",
+                    "1",
+                    [](const clap_host_t*, const char* name) -> const void* {
+                        return offerControls && !strcmp(name, CLAP_EXT_REMOTE_CONTROLS) ? &controls : nullptr;
+                    },
+                    [](const clap_host_t*) {},
+                    [](const clap_host_t*) {},
+                    [](const clap_host_t*) {}};
+int main(int argc, char** argv)
+{
+    CHECK(argc >= 2);
+    auto lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        fprintf(stderr, "%s\n", dlerror());
+    CHECK(lib);
+    auto e = (const clap_plugin_entry_t*)dlsym(lib, "clap_entry");
+    CHECK(e);
+    char cwd[4096];
+    CHECK(getcwd(cwd, sizeof cwd));
+    string root = string(cwd) + "/build/stick/";
+    CHECK(e->init((root + "Plugins/Palette.clap").c_str()));
+    auto f = (const clap_plugin_factory_t*)e->get_factory(CLAP_PLUGIN_FACTORY_ID);
+    auto p = f->create_plugin(f, &host, f->get_plugin_descriptor(f, 0)->id);
+    CHECK(p && p->init(p) && p->activate(p, 44100, 1, 64));
+    auto screen = (const sixteen_plugin_screen_t*)p->get_extension(p, SIXTEEN_EXT_SCREEN);
+    vector<uint32_t> frame(782 * 285, 0xdeadbeef);
+    auto snap = [&](string name, bool force = true)
+    {
+        sixteen_screen_surface_t surface{sizeof(surface), 2, frame.data(), 780, 285, 782, 0, 0};
+        sixteen_screen_rect_t area;
+        CHECK(screen->render(p, &surface, force, &area, 1) == 1);
+        if (!force)
+        {
+            auto partial = frame;
+            if (name == "chord" || name == "next")
+                CHECK(area.width == 352 && area.height == 58);
+            CHECK(screen->render(p, &surface, true, &area, 1) == 1);
+            CHECK(frame == partial);
+        }
+        FILE* file = fopen(("build/" + name + ".raw").c_str(), "wb");
+        CHECK(file);
+        for (int j = 0; j < 285; j++)
+        {
+            CHECK(frame[j * 782 + 780] == 0xdeadbeef && frame[j * 782 + 781] == 0xdeadbeef);
+            fwrite(&frame[j * 782], 4, 780, file);
+        }
+        fclose(file);
+    };
+    CHECK(screen);
+    screen->on_open(p, 780, 285);
+    snap("studio");
+    auto menu = (const sixteen_plugin_sample_menu_t*)p->get_extension(p, SIXTEEN_EXT_SAMPLE_MENU);
+    auto state = (const clap_plugin_state_t*)p->get_extension(p, CLAP_EXT_STATE);
+    auto param = (const clap_plugin_params_t*)p->get_extension(p, CLAP_EXT_PARAMS);
+    auto save = [&]()
+    {
+        string data;
+        clap_ostream_t out{&data, [](const clap_ostream_t* s, const void* src, uint64_t n) -> int64_t
+                           {
+                               n = std::min<uint64_t>(n, 5);
+                               ((string*)s->ctx)->append((const char*)src, n);
+                               return n;
+                           }};
+        CHECK(state->save(p, &out));
+        return data;
+    };
+    auto restore = [&](string data)
+    {
+        clap_istream_t in{&data, [](const clap_istream_t* s, void* dest, uint64_t n) -> int64_t
+                          {
+                              auto& v = *(string*)s->ctx;
+                              n = std::min<uint64_t>({n, 7, v.size()});
+                              memcpy(dest, v.data(), n);
+                              v.erase(0, n);
+                              return n;
+                          }};
+        return state->load(p, &in);
+    };
+    auto load = [&](string file, bool good = true)
+    {
+        char why[160]{};
+        bool ok = menu->load(p, 1, (root + "Samples/" + file).c_str(), why, sizeof why);
+        if (good != ok)
+            fprintf(stderr, "%s %s\n", file.c_str(), why);
+        CHECK(good == ok);
+        if (!ok)
+            CHECK(*why);
+    };
+    auto tap = [&](int x, int y)
+    {
+        CHECK(screen->touch(p, SIXTEEN_TOUCH_DOWN, x, y));
+        CHECK(screen->touch(p, SIXTEEN_TOUCH_UP, x + 2, y + 3));
+    };
+    struct Inputs
+    {
+        union Item
+        {
+            clap_event_header_t h;
+            clap_event_note_t note;
+            clap_event_param_value_t par;
+            clap_event_note_expression_t exp;
+        };
+        vector<Item> items;
+        clap_input_events_t list{this,
+                                 [](const clap_input_events_t* e) { return uint32_t(((Inputs*)e->ctx)->items.size()); },
+                                 [](const clap_input_events_t* e, uint32_t i) -> const clap_event_header_t*
+                                 { return &((Inputs*)e->ctx)->items.at(i).h; }};
+        void note(int key = 60, double vel = 1, int id = 1, uint32_t t = 0, int type = CLAP_EVENT_NOTE_ON)
+        {
+            Item a{};
+            a.note = {{sizeof(a.note), t, 0, uint16_t(type), 0}, id, 0, 0, int16_t(key), vel};
+            items.push_back(a);
+        }
+        void set(int id, double value, uint32_t t = 0)
+        {
+            Item a{};
+            a.par = {{sizeof(a.par), t, 0, CLAP_EVENT_PARAM_VALUE, 0}, unsigned(id), nullptr, -1, -1, -1, -1, value};
+            items.push_back(a);
+        }
+        void expression(int what, double value, int id = -1)
+        {
+            Item a{};
+            a.exp = {{sizeof(a.exp), 0, 0, CLAP_EVENT_NOTE_EXPRESSION, 0}, what, id, 0, 0, -1, value};
+            items.push_back(a);
+        }
+    } in;
+    clap_output_events_t results{nullptr, [](const clap_output_events_t*, const clap_event_header_t*) { return true; }};
+    float left[64], right[64];
+    float* channels[] = {left, right};
+    clap_audio_buffer_t output{channels, nullptr, 2, 0, 0};
+    clap_process_t process{};
+    process.audio_outputs = &output;
+    process.audio_outputs_count = 1;
+    process.in_events = &in.list;
+    process.out_events = &results;
+    CHECK(p->start_processing(p));
+    vector<double> ns;
+    auto run = [&](int n = 64, bool bench = false)
+    {
+        process.frames_count = n;
+        std::fill_n(left, 64, NAN);
+        std::fill_n(right, 64, NAN);
+        auto t = std::chrono::steady_clock::time_point{};
+        if (bench && argc == 4)
+            t = std::chrono::steady_clock::now();
+        if (bench)
+            bench_begin();
+        auto code = p->process(p, &process);
+        if (bench)
+            bench_end();
+        if (bench && argc == 4)
+            ns.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t).count());
+        CHECK(code != CLAP_PROCESS_ERROR);
+        in.items.clear();
+        for (int i = 0; i < n; i++)
+            CHECK(std::isfinite(left[i]) && std::isfinite(right[i]) && std::abs(left[i]) <= 1 &&
+                  std::abs(right[i]) <= 1);
+        if (n < 64)
+            CHECK(std::isnan(left[n]) && std::isnan(right[n]));
+        return code;
+    };
+    auto render = [&](int n, int block = 64)
+    {
+        vector<float> result;
+        while (n > 0)
+        {
+            int count = std::min(n, block);
+            run(count);
+            for (int i = 0; i < count; i++)
+            {
+                result.push_back(left[i]);
+                result.push_back(right[i]);
+            }
+            n -= count;
+        }
+        return result;
+    };
+    auto power = [](const vector<float>& x, int c, int first = 0)
+    {
+        double sum = 0;
+        for (size_t i = 2 * first + c; i < x.size(); i += 2)
+            sum += x[i] * x[i];
+        return sqrt(sum / (x.size() / 2 - first));
+    };
+    auto freq = [](const vector<float>& x, int c)
+    {
+        int crossings = 0;
+        for (size_t i = c + 2; i < x.size(); i += 2)
+            if (x[i - 2] < 0 && x[i] >= 0)
+                crossings++;
+        return crossings * 44100. / (x.size() / 2);
+    };
+    auto strike = [&](int key, int vel, int n = 8820, int k = 64)
+    {
+        p->reset(p);
+        in.note(key, vel / 127.);
+        return render(n, k);
+    };
+    if (argc > 2)
+    {
+        string scene = argv[2];
+        load(scene == "sf2" ? "Acrylic.sf2" : scene == "seam" ? "Edge.sfz" : "Layer.sfz");
+        uint32_t hash = 2166136261u;
+        int repeats = argc > 3 ? atoi(argv[3]) : 1;
+        ns.reserve(repeats * 192);
+        for (int j = 0; j < repeats * 192; j++)
+        {
+            int block = j % 192;
+            if (!block)
+                p->reset(p);
+            int voices = scene == "solo" ? 1 : scene == "octet" ? 8 : 16;
+            if (scene == "sweep")
+            {
+                in.set(1, (block / 8) % 6);
+                in.set(2, block * 13 % 101);
+                in.set(5, block % 17);
+                in.set(9, block % 3 ? 100 : block * 53 % 101);
+                in.expression(CLAP_NOTE_EXPRESSION_TUNING, (block * 23 % 289 - 144) / 4.);
+                in.expression(CLAP_NOTE_EXPRESSION_PRESSURE, (block % 11) * .1);
+                if (!(block % 4))
+                    for (int k = 0; k < 5; ++k)
+                        in.note((block * 5 + k * 17) % 128, (1 + (block + k * 11) % 127) / 127., 200 + block * 5 + k);
+            }
+            else if (!block || block == 64 || block == 128)
+                for (int i = 0; i < voices; i++)
+                    in.note(scene == "unity" ? 60 : 48 + (i * 7) % 29, .57, 17 * block + i, block == 64 ? 7 : 0);
+            if (block == 128)
+                for (int i = 0; i < voices; i++)
+                    in.note(51 + (i * 7) % 29, .6, 3000 + i, 12);
+            if (scene.compare(0, 5, "split") == 0)
+                for (int i = 0; i < 64; i += std::max(1, atoi(scene.c_str() + 5)))
+                    in.set(6, -10, i);
+            run(64, true);
+            for (auto* c : channels)
+                for (int i = 0; i < 64; i++)
+                {
+                    uint32_t u;
+                    memcpy(&u, c + i, 4);
+                    hash = (hash ^ u) * 16777619u;
+                }
+        }
+        printf("%s %08x\n", scene.c_str(), hash);
+        if (!ns.empty())
+        {
+            auto metrics = [&](const char* name, vector<double> m)
+            {
+                std::sort(m.begin(), m.end());
+                double mean = 0;
+                for (auto v : m)
+                    mean += v;
+                printf("%s mean %.0f median %.0f p99 %.0f p999 %.0f max %.0f ns\n", name, mean / m.size(),
+                       m[m.size() / 2], m[m.size() * 99 / 100], m[m.size() * 999 / 1000], m.back());
+            };
+            vector<double> chord, steal, pair;
+            for (size_t i = 0; i < ns.size(); i++)
+            {
+                if (i % 192 == 0)
+                    chord.push_back(ns[i]);
+                if (i % 192 == 128)
+                    steal.push_back(ns[i]);
+                if (i)
+                    pair.push_back(ns[i] + ns[i - 1]);
+            }
+            metrics("all", ns);
+            metrics("start", chord);
+            metrics("replace", steal);
+            metrics("pair", pair);
+        }
+    }
+    else
+    {
+        auto init = save();
+        auto* pages = static_cast<const clap_plugin_remote_controls_t*>(p->get_extension(p, CLAP_EXT_REMOTE_CONTROLS));
+        CHECK(pages && pages->count(p) == 2 && suggested == 0);
+        clap_remote_controls_page_t page{};
+        CHECK(pages->get(p, 1, &page));
+        CHECK(!strcmp(page.page_name, "Expression"));
+        for (int i = 0; i < 6; ++i)
+            CHECK(page.param_ids[i] == clap_id(7 + i));
+        auto firstPage = frame;
+        tap(256, 197);
+        CHECK(suggested == page.page_id);
+        snap("expression", false);
+        CHECK(frame != firstPage && save() == init);
+        screen->on_close(p);
+        suggested = CLAP_INVALID_ID;
+        screen->on_open(p, 780, 285);
+        CHECK(suggested == 1);
+        tap(256, 197);
+        CHECK(suggested == 0 && save() == init);
+        snap("palette-return", false);
+        CHECK(frame == firstPage);
+        screen->on_close(p);
+        offerControls = false;
+        screen->on_open(p, 780, 285);
+        CHECK(!screen->touch(p, SIXTEEN_TOUCH_DOWN, 256, 197));
+        screen->on_close(p);
+        offerControls = true;
+        screen->on_open(p, 780, 285);
+        // First row in the synthetic library is Acrylic.sf2. Enter through
+        // the default browser, even when there is no host file picker.
+        tap(90, 104);
+        tap(100, 70);
+        CHECK(save().find("Samples/Acrylic.sf2") != string::npos);
+        CHECK(restore(init));
+        for (int i = 0; i < 6; i++)
+        {
+            auto x = strike(60, 100);
+            CHECK(power(x, 0) > .005);
+            CHECK(x == strike(60, 100, 8820, 13));
+            tap(312, 62);
+        }
+        tap(26, 24);
+        snap("about", false);
+        tap(660, 250);
+        tap(320, 24);
+        snap("guide");
+        tap(391, 255);
+        tap(734, 131);
+        snap("note", false);
+        tap(400, 250);
+        snap("impasto", false);
+        for (int i = 2; i <= 5; i++)
+        {
+            CHECK(screen->selector_turn(p, 1));
+            snap("card" + std::to_string(i + 1), false);
+        }
+        CHECK(screen->selector_turn(p, 1));
+        CHECK(screen->selector_push(p));
+        CHECK(save() == init);
+        tap(90, 104);
+        snap("browse");
+        tap(750, 20);
+        load("Acrylic.sf2");
+        auto sf2 = save();
+        CHECK(sf2.find("Samples/Acrylic.sf2") != string::npos && sf2.find(root) == string::npos);
+        auto a = strike(60, 50);
+        CHECK(std::abs(freq(a, 0) - 440) <= 5 && power(a, 1) == 0);
+        auto b = strike(60, 127);
+        CHECK(std::abs(freq(b, 0) - 660) <= 5 && power(b, 1) == 0 && power(b, 0) > 4 * power(a, 0));
+        tap(312, 62);
+        auto c = strike(60, 127);
+        CHECK(std::abs(freq(c, 1) - 1320) <= 5 && power(c, 0) == 0);
+        CHECK(screen->selector_turn(p, -1));
+        snap("bank");
+        CHECK(screen->selector_push(p));
+        CHECK(save() == sf2);
+        CHECK(restore(sf2) && strike(60, 127) == b);
+        load("Sixteen.sf2");
+        CHECK(std::abs(freq(strike(60, 127), 0) - 660) <= 5);
+        load("Layer.sfz");
+        auto saved = save();
+        auto l = strike(60, 127);
+        CHECK(std::abs(freq(l, 0) - 440) <= 5 && std::abs(freq(l, 1) - 660) <= 5);
+        CHECK(l == strike(60, 127, 8820, 1));
+        auto low = strike(60, 60);
+        CHECK(std::abs(freq(low, 1) - 440) <= 5);
+        auto pitched = strike(67, 127);
+        CHECK(std::abs(freq(pitched, 0) - 659.255) <= 6);
+        CHECK(pitched == strike(67, 127, 8820, 37));
+        CHECK(std::abs(freq(strike(84, 127), 0) - 1760) <= 5);
+        CHECK(std::abs(freq(strike(48, 127), 0) - 220) <= 5);
+        for (auto bad : {"Broken.sf2", "Short.sf2", "Range.sf2", "Cycle.sfz", "Loop.sfz", "Bad.sfz", "Escape.sfz",
+                         "Missing.sfz", "Unknown.sfz"})
+        {
+            load(bad, false);
+            CHECK(save() == saved && strike(60, 127) == l);
+        }
+        CHECK(!restore(saved.substr(0, saved.size() - 1)) && save() == saved);
+        string lost = saved;
+        lost.replace(lost.find("Layer"), 5, "never");
+        CHECK(restore(lost) && save() == lost && power(strike(60, 127), 0) == 0);
+        CHECK(restore(saved) && save() == saved && strike(60, 127) == l);
+        for (int i = 0; i < 4; i++)
+        {
+            p->reset(p);
+            in.note(60, 1, 12, 7);
+            run(16);
+            for (int j = 0; j <= 7; j++)
+                CHECK(left[j] == 0);
+            CHECK(left[8] != 0);
+        }
+        p->reset(p);
+        in.note();
+        in.expression(CLAP_NOTE_EXPRESSION_TUNING, 12);
+        CHECK(std::abs(freq(render(8820), 0) - 880) <= 5);
+        p->reset(p);
+        in.note();
+        auto normal = render(4410);
+        in.expression(CLAP_NOTE_EXPRESSION_PRESSURE, 1, 1);
+        CHECK(power(render(4410), 0) > power(normal, 0) * 1.2);
+        in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_CHOKE);
+        render(192);
+        CHECK(run() == CLAP_PROCESS_SLEEP);
+        load("Round.sfz");
+        p->reset(p);
+        in.note();
+        auto first = render(5000);
+        in.note();
+        auto second = render(5000);
+        CHECK(power(first, 0) > 0 && power(first, 1) == 0 && power(second, 0) == 0 && power(second, 1) > 0);
+        if (access((root + "Samples/Compressed.sfz").c_str(), R_OK) == 0)
+        {
+            load("Compressed.sfz");
+            CHECK(std::abs(freq(strike(60, 127), 0) - 440) <= 5);
+            puts("FLAC pass");
+        }
+        load("Float.sfz");
+        CHECK(std::abs(freq(strike(60, 127, 4000), 0) - 479) < 14);
+        load("High.sfz");
+        double reference = power(strike(60, 127), 0, 500);
+        double reject = 20 * log10(power(strike(72, 127), 0, 500) / reference);
+        double high = 20 * log10(power(strike(84, 127), 0, 500) / reference);
+        printf("17 kHz alias rejection 2x %.2f dB, 4x %.2f dB\n", reject, high);
+        CHECK(reject < -85 && high < -90);
+        load("Edge.sfz");
+        for (int k : {0, 12, 60, 78, 92, 127})
+        {
+            auto out = strike(k, 127, 1200);
+            CHECK(strike(k, 127, 1200, 3) == out);
+            in.note(k, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+            render(4096);
+            CHECK(run() == CLAP_PROCESS_SLEEP);
+        }
+        load("Layer.sfz");
+        vector<vector<float>> shades;
+        for (auto pos :
+             vector<std::pair<int, int>>{{503, 222}, {412, 198}, {414, 97}, {494, 52}, {582, 67}, {622, 142}})
+        {
+            tap(pos.first, pos.second);
+            auto y = strike(60, 127, 10000);
+            CHECK(power(y, 0) > .0005);
+            CHECK(std::find(shades.begin(), shades.end(), y) == shades.end());
+            shades.push_back(y);
+        }
+        snap("violet");
+        const std::pair<int, int> tags[] = {{503, 252}, {412, 228}, {414, 127}, {494, 82}, {582, 97}, {622, 172}};
+        for (int i = 0; i < 6; ++i)
+        {
+            tap(tags[i].first, tags[i].second);
+            double paint = -1;
+            CHECK(param->get_value(p, 1, &paint) && int(paint) == i);
+        }
+        tap(33, 240);
+        tap(90, 197);
+        snap("painted", false);
+        auto sequence = save();
+        p->reset(p);
+        in.note();
+        in.note(67, .1, 2);
+        run();
+        snap("chord", false);
+        in.note(60, 1, 3);
+        run();
+        snap("next", false);
+        CHECK(restore(sequence) && save() == sequence);
+        // A chord advances exactly once. A transport start rewinds the paint.
+        auto lit = [&](int i) { return frame[225 * 782 + 34 + 40 * i] == 0xffffffff; };
+        CHECK(!lit(0) && lit(1) && !lit(2));
+        clap_event_transport_t transport{};
+        transport.flags = CLAP_TRANSPORT_IS_PLAYING;
+        process.transport = &transport;
+        in.note(61, 1, 4);
+        run();
+        snap("restart");
+        CHECK(lit(0) && !lit(1));
+        process.transport = nullptr;
+        auto repeat = [&](int block)
+        {
+            p->reset(p);
+            vector<float> x;
+            for (int i = 0; i < 32; i++)
+            {
+                in.note(54 + i % 18, .55, i);
+                auto y = render(257, block);
+                x.insert(x.end(), y.begin(), y.end());
+            }
+            return x;
+        };
+        CHECK(repeat(64) == repeat(1));
+        CHECK(restore(init));
+        for (int scene = 0; scene < 6; scene++)
+        {
+            in.set(1, scene);
+            in.set(2, 100);
+            in.set(5, 150);
+            run();
+            for (int k : {0, 47, 60, 100, 127})
+                strike(k, 127, 2048);
+        }
+        CHECK(restore(saved));
+        // Zero depth must bypass all six pigments, even on a loop with no release tail.
+        for (int i = 0; i < 6; i++)
+        {
+            in.set(1, i);
+            in.set(2, 0);
+            run();
+            CHECK(strike(60, 127) == l);
+        }
+        CHECK(restore(saved));
+        std::atomic<bool> done{false};
+        std::thread audio(
+            [&]()
+            {
+                for (int j = 0; j < 1000 || !done; j++)
+                {
+                    if (j % 9 == 0)
+                        in.note(50 + j % 20, .7, j);
+                    run(1 + j % 64);
+                }
+            });
+        for (int j = 0; j < 48; j++)
+        {
+            load(j % 2 ? "Layer.sfz" : "Acrylic.sf2");
+            CHECK(!save().empty());
+        }
+        done = true;
+        audio.join();
+        double v;
+        CHECK(param->get_value(p, 6, &v) && v == -10);
+        printf("PASS banks, loops, pitch, velocity, state, malformed input, expression, colors, splits, steals and "
+               "concurrent swaps\n");
+    }
+    p->stop_processing(p);
+    screen->on_close(p);
+    p->deactivate(p);
+    p->destroy(p);
+    e->deinit();
+    dlclose(lib);
+}
