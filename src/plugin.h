@@ -51,6 +51,7 @@ class Palette final : public tpl::PluginBase
     bool action(int target);
     int hit(int x, int y) const;
     void files(const string&);
+    const sixteen_host_sample_menu_t* hostFiles() const;
     int rows() const;
     uint32_t draw(const sixteen_screen_surface_t&, bool, sixteen_screen_rect_t*);
     static constexpr unsigned original = (1 << 3) | (4 << 6) | (2 << 12) | (3 << 18) | (5 << 21);

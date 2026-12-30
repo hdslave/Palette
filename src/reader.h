@@ -45,7 +45,7 @@ struct File
     explicit File(const string& path)
     {
         struct stat st{};
-        check(!stat(path.c_str(), &st) && S_ISREG(st.st_mode), "File missing");
+        check(!stat(path.c_str(), &st) && S_ISREG(st.st_mode), "Missing file");
         check(st.st_size > 0 && st.st_size <= 2147483647, "Empty or over 2 GB");
         length = uint32_t(st.st_size);
         fp.reset(fopen(path.c_str(), "rb"));
@@ -55,11 +55,11 @@ struct File
     {
         check(at <= length && n <= length - at && fseek(fp.get(), at, SEEK_SET) == 0 &&
                   fread(dest, 1, n, fp.get()) == n,
-              "Short read");
+              "Damaged file");
     }
     Bytes bytes(Chunk c, uint32_t limit = 4 << 20)
     {
-        check(c.len && c.len <= limit, "Metadata too large or empty");
+        check(c.len && c.len <= limit, "Damaged file");
         Bytes b(c.len);
         read(c.pos, b.data(), b.size());
         return b;
@@ -92,7 +92,7 @@ struct File
         uint8_t h[12];
         read(0, h, 12);
         check(!memcmp(h, "RIFF", 4) && !memcmp(h + 8, id, 4) && u32(h + 4) >= 4 && u32(h + 4) <= length - 8,
-              "Invalid RIFF");
+              "Not an SF2 or WAV file");
         return {12, u32(h + 4) - 4};
     }
 };

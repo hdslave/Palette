@@ -3,7 +3,7 @@
 
 ![The control window beside the six labeled paints](studio.png)
 
-**Start with a sound.** On an instrument track choose Palette and play a pad. The first sound is Ochre Keys. Touch the arrows beside its name to try the six built-in Studies. Touch the sound name to choose from the list. You can also turn and press the selector.
+**Start with a sound.** On an instrument track choose Palette and play a pad. The first sound is Ochre Keys. Touch the arrows beside its name to try the six built-in Studies. Touch the sound name or **Studies** to choose from the list. You can also turn and press the selector.
 
 **Choose a paint.** The label on each paint says what it does. With **Sequence** unchecked, touch a paint or its label and play a new note to hear it. The yellow box in the window shows its name and effect. Tap that box or the marble bust to visit the Gallery Notes. Each card has a playing idea. Select **Use** to take that paint back to the palette. The **?** button opens the field guide. Tap the CD icon in the title bar for **About Palette**.
 
@@ -52,8 +52,8 @@ Extract the SP-16 ZIP. Copy the two items inside it, `Palette.clap` and the `Pal
 
 Put your .sf2 banks or .sfz instruments under `Samples/`. Preserve the layout of each kit, including its referenced samples and includes. For example, an instrument at `Samples/Pastel/Keys.sfz` with `sample=Waves/C4.wav` needs `Samples/Pastel/Waves/C4.wav`.
 
-* **Browse** opens the plug-in's own file list. Tap a row or use the selector and Open. **Up** returns one level. **Host menu** opens the DriftOS browser. On a build with instrument browsing, choose an SF2 or SFZ there, then tap the back arrow to play it in Palette. A check mark identifies the loaded file. Instrument files have no waveform preview. If an older host only lists audio, use Palette’s own **Browse** list.
-* For a SoundFont, tap the name to see programs or use the arrows to step through them. For an SFZ, tap its name to reopen the folder. **Studies** goes back to Ochre Keys. Changing the sound this way preserves the paints. Loading a factory preset from the host resets the controls and pattern.
+* **Browse** opens the plug-in's own file list. Tap a row or use the selector and Open. **Up** returns one level. **DriftOS files** opens the DriftOS browser. Choose an SF2 or SFZ there, then tap the back arrow to play it in Palette. The button carries the name of the app that runs Palette and is hidden if that app has no browser. A check mark identifies the loaded file. Instrument files have no waveform preview. DriftOS 0.0.7 and earlier list only audio there, so use Palette’s own **Browse** list.
+* For a SoundFont, tap the name to see programs or use the arrows to step through them. For an SFZ, tap its name to reopen the folder. **Studies** opens the list of built-in sounds. If a file was loaded, Ochre Keys plays until you choose another. Changing the sound this way preserves the paints. Loading a factory preset from the host resets the controls and pattern.
 * When saving a project or preset, Palette remembers the instrument location, program index, settings and paint sequence. Keep the files in place. Stick paths are relative to the stick, so they can move with the project. A missing instrument recalls silently. Restore the files and tap the name to retry, or choose a replacement. A rejected file picked manually leaves the previous sound in place.
 
 ## Format and memory limits

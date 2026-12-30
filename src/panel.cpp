@@ -20,6 +20,8 @@ const char* const effects[] = {"Natural", "Drive", "Short", "Swell", "Soft", "Re
 const char* const lines[] = {"As recorded",        "Drives the accents", "Quick, short hits",
                              "A slow attack",      "A darker sound",     "Plays backwards"};
 constexpr uint32_t colors[] = {0xfffff8db, 0xfffd4321, 0xffffc42a, 0xff237c52, 0xff3756ab, 0xff874790};
+// The paints as they look in the painting.
+constexpr uint32_t wet[] = {0xfff4ece8, 0xffde1008, 0xfff6b208, 0xff108a20, 0xff0034cd, 0xff8b18ac};
 constexpr uint32_t ink = 0xff000000, black = ink, light = 0xffffe398, cream = 0xffffffff, face = 0xffc0c0c0,
                    shadow = 0xff808080, navy = 0xff000080, paper = 0xffffffe1;
 // The controls are one Windows 95 window that lies on the painting. Everything right of `side` is the painting itself.
@@ -212,7 +214,7 @@ void artNote(Canvas& c, int n)
     c.text(193, 112, note.a, 2, ink);
     c.text(193, 137, note.b, 2, ink);
     c.disc(202, 187, 10, ink);
-    c.disc(202, 187, 8, colors[n]);
+    c.disc(202, 187, 8, wet[n]);
     c.text(222, 181, note.tip, 2, navy);
     button(c, {14, 232, 131, 42}, "Close");
     button(c, {151, 232, 156, 42}, "< Prev");
@@ -275,7 +277,7 @@ void Palette::files(const string& dir)
     DIR* dirp = opendir(folder.c_str());
     if (!dirp)
     {
-        status = "Create Samples folder";
+        status = "Folder not found";
         return;
     }
     std::unique_ptr<DIR, int (*)(DIR*)> guard(dirp, closedir);
@@ -293,7 +295,7 @@ void Palette::files(const string& dir)
             list.push_back({name, false});
         if (list.size() >= 4096)
         {
-            status = "4096 entry limit";
+            status = "Only the first 4096 files";
             break;
         }
     }
@@ -302,6 +304,12 @@ void Palette::files(const string& dir)
     for (size_t i = 0; i < list.size(); i++)
         if (folder + list[i].name == path)
             focus = int(i);
+}
+// The file browser of the host, if it has one.
+const sixteen_host_sample_menu_t* Palette::hostFiles() const
+{
+    auto* menu = (const sixteen_host_sample_menu_t*)host_->get_extension(host_, SIXTEEN_EXT_SAMPLE_MENU_HOST);
+    return menu && menu->struct_size >= sizeof(*menu) && menu->version && menu->open ? menu : nullptr;
 }
 int Palette::rows() const
 {
@@ -322,7 +330,7 @@ int Palette::hit(int x, int y) const
     if (page != Main)
     {
         if (y < 49)
-            return x < 45 ? Cancel : page == Files && x >= 556 && x < 726 ? Host : -1;
+            return x < 45 ? Cancel : page == Files && x >= 556 && x < 726 && hostFiles() ? Host : -1;
         if (y >= 232)
             return x < 146 ? Up : x < 315 ? Back : x < 492 ? Forward : Enter;
         int i = (y - 49) / 45;
@@ -459,17 +467,24 @@ bool Palette::action(int id)
         files(path.compare(0, root.size() + 8, root + "Samples/") == 0 ? directory(path) : root + "Samples/");
         break;
     case Gallery:
-        choose("", 0);
+        // The list of Studies. Coming from a file, the first one plays until another is chosen.
+        if (!path.empty())
+            choose("", 0);
+        if (path.empty() && display)
+        {
+            page = Programs;
+            focus = selected;
+        }
         break;
     case Run:
         editFromScreen(Seq, !value(Seq), Gesture::Single);
         break;
     case Host:
     {
-        auto* menu = (const sixteen_host_sample_menu_t*)host_->get_extension(host_, SIXTEEN_EXT_SAMPLE_MENU_HOST);
+        auto* menu = hostFiles();
         sixteen_sample_request_t req{sizeof(req), 1, 1, "Palette", path.empty() ? nullptr : path.c_str(), "sf2;sfz"};
-        if (!menu || menu->struct_size < sizeof(*menu) || !menu->version || !menu->open || !menu->open(host_, &req))
-            status = "Host picker unavailable";
+        if (!menu || !menu->open(host_, &req))
+            status = "Browser unavailable";
         break;
     }
     case Cancel:
@@ -694,14 +709,13 @@ uint32_t Palette::draw(const sixteen_screen_surface_t& s, bool force, sixteen_sc
         window(c, "Palette - Field Guide");
         c.fill({13, 48, 754, 175}, paper);
         raised(c, {13, 48, 754, 175}, true);
-        const char* help[] = {"Natural", "Drive", "Short", "Swell left", "Soft right", "Backwards"};
         for (int j = 0; j < 6; j++)
         {
             int x = 38 + j / 3 * 364, y = 66 + 31 * (j % 3);
             daub(c, {x - 10, y - 3, 24, 24}, j);
             raised(c, {x - 10, y - 3, 24, 24}, true);
             c.text(x + 26, y, pigments[j], 2, navy, true);
-            c.text(x + 160, y, help[j], 2, ink);
+            c.text(x + 140, y, lines[j], 2, ink);
         }
         c.line(27, 158, 749, 158, shadow, 1);
         c.text(30, 171, "Choose a paint, then touch the steps you want to color.", 2, ink);
@@ -715,14 +729,17 @@ uint32_t Palette::draw(const sixteen_screen_surface_t& s, bool force, sixteen_sc
         string text =
             page == Programs ? (path.empty() ? "Studies" : leaf(path)) : leaf(folder.substr(0, folder.size() - 1));
         text = status.empty() ? string(page == Files ? "Open - " : "Instruments - ") + text : status;
-        window(c, shortName(text, page == Files ? 486 : 666).c_str());
-        if (page == Files)
-            button(c, {562, 8, 157, 27}, "Host menu...");
+        const bool browser = page == Files && hostFiles();
+        window(c, shortName(text, browser ? 486 : 666).c_str());
+        if (browser)
+            button(c, {562, 8, 157, 27}, string(host_->name && *host_->name ? host_->name : "Host") + " files...");
         raised(c, {10, 45, 759, 187}, true);
         c.fill({14, 49, 751, 179}, cream);
         int count = rows();
         if (!count)
-            label(c, {15, 49, 750, 175}, "Place SF2 or SFZ files in Samples", ink);
+            label(c, {15, 49, 750, 175},
+                  folder == root + "Samples/" ? "Put SF2 or SFZ files in the Samples folder" : "No SF2 or SFZ files in this folder",
+                  ink);
         for (int j = 0; j < 4; j++)
         {
             int i = focus / 4 * 4 + j;

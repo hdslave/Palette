@@ -36,9 +36,16 @@ extern "C" __attribute__((used, noinline)) void bench_end()
 using std::string;
 using std::vector;
 static clap_id suggested = CLAP_INVALID_ID;
-static bool offerControls = true;
+static bool offerControls = true, offerFiles = false;
+static std::string asked;
 const clap_host_remote_controls_t controls = {[](const clap_host_t*) {},
                                               [](const clap_host_t*, clap_id id) { suggested = id; }};
+const sixteen_host_sample_menu_t files = {sizeof(files), SIXTEEN_SAMPLE_MENU_VERSION,
+                                          [](const clap_host_t*, const sixteen_sample_request_t* r)
+                                          {
+                                              asked = r->types;
+                                              return true;
+                                          }};
 clap_host_t host = {CLAP_VERSION_INIT,
                     nullptr,
                     "Studio",
@@ -46,6 +53,8 @@ clap_host_t host = {CLAP_VERSION_INIT,
                     "",
                     "1",
                     [](const clap_host_t*, const char* name) -> const void* {
+                        if (offerFiles && !strcmp(name, SIXTEEN_EXT_SAMPLE_MENU_HOST))
+                            return &files;
                         return offerControls && !strcmp(name, CLAP_EXT_REMOTE_CONTROLS) ? &controls : nullptr;
                     },
                     [](const clap_host_t*) {},
@@ -373,9 +382,31 @@ int main(int argc, char** argv)
         CHECK(screen->selector_turn(p, 1));
         CHECK(screen->selector_push(p));
         CHECK(save() == init);
+        // The host's own browser is offered only by a host that has one, under that host's name.
         tap(90, 104);
+        snap("browse-alone");
+        auto alone = frame;
+        CHECK(!screen->touch(p, SIXTEEN_TOUCH_DOWN, 640, 20));
+        offerFiles = true;
         snap("browse");
+        CHECK(frame != alone);
+        tap(640, 20);
+        CHECK(asked == "sf2;sfz" && save() == init);
+        offerFiles = false;
         tap(750, 20);
+        // Studies opens their list and keeps the one that plays.
+        tap(312, 62);
+        auto giverny = save();
+        CHECK(giverny != init);
+        tap(254, 104);
+        CHECK(save() == giverny);
+        snap("studies");
+        CHECK(screen->selector_turn(p, 1) && screen->selector_push(p));
+        CHECK(save() != giverny && save() != init);
+        load("Acrylic.sf2");
+        tap(254, 104);
+        CHECK(save() == init);
+        CHECK(screen->selector_push(p) && save() == init);
         load("Acrylic.sf2");
         auto sf2 = save();
         CHECK(sf2.find("Samples/Acrylic.sf2") != string::npos && sf2.find(root) == string::npos);
