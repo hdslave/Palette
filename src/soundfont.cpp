@@ -291,7 +291,7 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             for (const auto& m : r.modulators)
                 if (m.target >= 8 && m.target <= 11)
                     r.filter = LowPass;
-            check(b.regions.size() < 4096, "Over 4096 regions");
+            check(b.regions.size() < maxRegions, "Over 4096 regions");
             b.regions.push_back(r);
         };
         auto attempt = [&](auto&& part)

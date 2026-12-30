@@ -354,7 +354,7 @@ struct Parser
             b.switches[i].used[r.switchKey] = true;
             r.switches = int(i);
         }
-        check(b.regions.size() < 4096, "Over 4096 regions");
+        check(b.regions.size() < maxRegions, "Over 4096 regions");
         b.regions.push_back(r);
     }
     void header(const string& name)

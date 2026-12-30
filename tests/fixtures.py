@@ -35,6 +35,16 @@ wave("Float.wav",tone(440),bits=32,rate=48000)
 """)
 (dir/'loud.inc').write_text('<region> sample=Stereo one.wav lovel=64 // velocity change\n')
 (dir/'Round.sfz').write_text('<group> seq_length=2 key=C4 loop_mode=one_shot\n<region> seq_position=1 sample=Pure.wav pan=-100\n<region> seq_position=2 sample="Stereo one.wav" pan=100')
+# Takes that change over at different keys, a drum of its own, and a sample with a crest at both ends.
+(dir/'Turns.sfz').write_text("""<group> seq_length=2 loop_mode=one_shot pitch_keytrack=0
+<region> seq_position=1 lokey=60 hikey=64 sample=Pure.wav pan=-100
+<region> seq_position=2 lokey=59 hikey=62 sample=Pure.wav pan=100
+<region> seq_position=2 lokey=63 hikey=65 sample=Pure.wav pan=100
+<region> seq_position=1 key=36 sample=Pure.wav pan=-100
+<region> seq_position=2 key=36 sample=Pure.wav pan=100
+""")
+wave('Crest.wav',tone(75,147+2646)[147:],bits=16)
+(dir/'Crest.sfz').write_text('<region> sample=Crest.wav loop_mode=no_loop')
 (dir/'Edge.sfz').write_text('<region> sample=Tiny.wav loop_mode=loop_sustain loop_start=2 loop_end=4')
 (dir/'High.sfz').write_text('<region> sample=Hi.wav loop_mode=loop_continuous')
 (dir/'Float.sfz').write_text('<region> sample=Float.wav loop_mode=no_loop')
@@ -69,6 +79,9 @@ wave("Float.wav",tone(440),bits=32,rate=48000)
 (dir/'Dull.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=110')
 (dir/'Sweep.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=110 '
     'resonance=3 fileg_depth=6000 fileg_decay=0.5 fileg_sustain=0 fileg_release=0.2 pitchlfo_freq=5 pitchlfo_depth=100 amplfo_freq=3 amplfo_depth=3')
+# Notes that die away behind a filter that stays where it is, as most programs of a SoundFont do.
+(dir/'Decay.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=3000 '
+    'ampeg_decay=4 ampeg_sustain=5 ampeg_release=2')
 streamed=bytearray((dir/'Pure.wav').read_bytes());streamed[4:8]=b'\xff'*4
 (dir/'Streamed.wav').write_bytes(streamed+b'\0\0\0')
 (dir/'Streamed.sfz').write_text('<region> sample=Streamed.wav loop_mode=loop_continuous loop_start=0 loop_end=4409')

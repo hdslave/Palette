@@ -74,10 +74,46 @@ static vector<float> octave(const vector<float>& x, bool cyclic)
     }
     return y;
 }
+// Regions that can answer the same note count their notes together. A melody then moves through the
+// takes of an instrument from key to key, and a kick and a snare each go through their own.
+void Bank::takeTurns()
+{
+    vector<int> up(regions.size()), number(regions.size(), -1);
+    for (size_t i = 0; i < up.size(); i++)
+        up[i] = int(i);
+    auto root = [&](int i)
+    {
+        while (up[i] != i)
+            i = up[i] = up[up[i]];
+        return i;
+    };
+    for (size_t i = 0; i < regions.size(); i++)
+    {
+        const auto& a = regions[i];
+        if (a.round < 2)
+            continue;
+        // Two overlapping ranges always share the lowest key of one of them.
+        for (int j : keys[a.lo])
+        {
+            const auto& b = regions[j];
+            if (b.round > 1 && a.lv <= b.hv && b.lv <= a.hv && a.randLo < b.randHi && b.randLo < a.randHi &&
+                (a.switches < 0 || a.switches != b.switches || a.switchKey == b.switchKey))
+                up[root(j)] = root(int(i));
+        }
+    }
+    for (size_t i = 0; i < regions.size(); i++)
+        if (regions[i].round > 1)
+        {
+            int& n = number[root(int(i))];
+            if (n < 0)
+                n = sets++;
+            regions[i].set = n;
+        }
+}
 void Bank::prepare(double rate)
 {
     check(!regions.empty(), "No playable regions");
-    check(regions.size() <= 4096, "Over 4096 regions");
+    check(regions.size() <= maxRegions, "Over 4096 regions");
     vector<bool> cyclic(samples.size(), true);
     vector<double> speeds(samples.size(), 0);
     for (size_t i = 0; i < regions.size(); i++)
@@ -130,6 +166,7 @@ void Bank::prepare(double rate)
         double ratio = s.rate / rate * std::exp2(((top - r.root) * r.keytrack + r.tune + up) / 1200.);
         speeds[r.sample] = std::max(speeds[r.sample], ratio);
     }
+    takeTurns();
     for (size_t i = 0; i < samples.size(); i++)
     {
         auto& levels = samples[i].levels;

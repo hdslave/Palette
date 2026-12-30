@@ -40,6 +40,8 @@ struct Engine
         // The region's settings after this note's velocity and key.
         Tones own;
         int key, ch, id, played, level, band, delay, remain, hold, decay, life, stage, settle;
+        // Set once the sample has run out: how many frames of the block were left.
+        int rest = -1;
         uint32_t serial;
         int64_t phase, step;
         float pitch, attackInc, decayMul, releaseMul, env, amp, pan;
@@ -61,7 +63,12 @@ struct Engine
     const Bank* bank = nullptr;
     Voice voice[polyphony]{};
     int active = 0, cursor = 0, stroke = 0;
-    uint32_t serial = 0, dice = 0, round[128]{};
+    uint32_t serial = 0, dice = 0;
+    // How many notes each set of regions has had, and the last of them.
+    struct Turn
+    {
+        uint32_t strike, count;
+    } turns[maxRegions]{};
     float bend[16]{}, pressure[16]{}, wheel[16]{};
     bool pedal[16]{};
     float level = 0, levelTarget = 0, glide = 0, tailL = 0, tailR = 0, tailMul = 0;

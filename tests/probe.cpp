@@ -260,7 +260,7 @@ int main(int argc, char** argv)
     if (argc > 2)
     {
         string scene = argv[2];
-        load(scene == "sf2" ? "Acrylic.sf2" : scene == "seam" ? "Edge.sfz" : scene == "filter" ? "Sweep.sfz" : "Layer.sfz");
+        load(scene == "sf2" ? "Acrylic.sf2" : scene == "seam" ? "Edge.sfz" : scene == "filter" ? "Sweep.sfz" : scene == "decay" ? "Decay.sfz" : "Layer.sfz");
         uint32_t hash = 2166136261u;
         int repeats = argc > 3 ? atoi(argv[3]) : 1;
         ns.reserve(repeats * 192);
@@ -653,6 +653,40 @@ int main(int argc, char** argv)
         in.note();
         auto second = render(5000);
         CHECK(power(first, 0) > 0 && power(first, 1) == 0 && power(second, 0) == 0 && power(second, 1) > 0);
+        // A melody goes through the takes, and a drum between its notes through its own.
+        load("Turns.sfz");
+        p->reset(p);
+        int turn = 0;
+        for (int key : {60, 62, 64, 61, 63, 60})
+        {
+            for (int side : {key, 36})
+            {
+                in.note(side);
+                auto x = render(5000);
+                CHECK(power(x, turn % 2) > 0 && power(x, 1 - turn % 2) == 0);
+            }
+            turn++;
+        }
+        // A sample that runs out while it is loud fades, forward and in reverse, in blocks of any size.
+        load("Crest.sfz");
+        for (int paint : {0, 5})
+        {
+            in.set(1, paint);
+            run();
+            auto whole = strike(60, 127, 6000);
+            float peak = 0, step = 0;
+            for (size_t i = 2; i < whole.size(); i++)
+            {
+                peak = std::max(peak, std::abs(whole[i]));
+                if (i > 2000)
+                    step = std::max(step, std::abs(whole[i] - whole[i - 2]));
+            }
+            CHECK(step < .04f * peak && whole[whole.size() - 1] == 0);
+            for (int block : {1, 13, 37})
+                CHECK(strike(60, 127, 6000, block) == whole);
+        }
+        in.set(1, 0);
+        run();
         if (access((root + "Samples/Compressed.sfz").c_str(), R_OK) == 0)
         {
             load("Compressed.sfz");

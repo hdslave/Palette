@@ -29,7 +29,7 @@ for side in fast reference; do
         so="ref/Palette.clap"
     fi
     cp "$so" ./test.clap
-    for scene in solo octet unity dense sf2 split seam sweep split2 split3 split4 split7 split15 filter; do
+    for scene in solo octet unity dense sf2 split seam sweep split2 split3 split4 split7 split15 filter decay; do
         log="$work/build/arm/$scene.$side.log"
         $run -plugin "./count.so,$markers" "$probe" ./test.clap "$scene" >"$log" 2>&1 || { cat "$log"; exit 1; }
         cat "$log"
@@ -43,4 +43,4 @@ for side in fast reference; do
         done
     fi
 done
-echo 'PASS matched ARM audio hashes for all fourteen scenes'
+echo 'PASS matched ARM audio hashes for all fifteen scenes'

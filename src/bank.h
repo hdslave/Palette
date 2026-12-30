@@ -11,7 +11,7 @@ namespace palette
 using std::string;
 using std::vector;
 constexpr int taps = 24, phases = 1024, bands = 17;
-constexpr size_t maxPCM = 48 * 1024 * 1024;
+constexpr size_t maxPCM = 48 * 1024 * 1024, maxRegions = 4096;
 enum Loop
 {
     Dry,
@@ -82,7 +82,8 @@ struct Region : Tones
     int sample = 0, lo = 0, hi = 127, lv = 0, hv = 127, root = 60, fixed = -1, velocity = -1;
     int offset = 0, end = 0, loopStart = 0, loopEnd = 0;
     Loop loop = Dry;
-    int group = 0, offBy = 0, round = 1, position = 1;
+    // Plays on every round-th of the notes that its set counts.
+    int group = 0, offBy = 0, round = 1, position = 1, set = 0;
     int fadeInLo = 0, fadeInHi = 0, fadeOutLo = 127, fadeOutHi = 127;
     float keytrack = 100, veltrack = 1;
     Filter filter = Open;
@@ -121,11 +122,14 @@ struct Bank
     std::array<vector<unsigned short>, 128> keys;
     vector<Patch> patches;
     vector<Switches> switches;
+    // How many sets of regions take turns.
+    int sets = 0;
     // Opcodes nobody here follows, and zones, regions or samples that had to be left out.
     int selected = 0, skipped = 0, lost = 0;
     size_t bytes = 0;
     void reservePCM(int frames, int channels);
     void prepare(double rate);
+    void takeTurns();
 };
 struct File;
 // With a step, a SoundFont program that cannot play makes way for the next one in that direction.
