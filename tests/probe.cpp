@@ -463,6 +463,21 @@ int main(int argc, char** argv)
         CHECK(strike(60, 127) == c);
         load("Plain.sfz");
         auto plain = strike(60, 127);
+        // No paint moves a sound to the side.
+        for (int i = 0; i < 6; i++)
+        {
+            in.set(1, i);
+            in.set(2, 100);
+            run();
+            auto painted = strike(60, 127);
+            bool centered = power(painted, 0) > 0;
+            for (size_t j = 0; j < painted.size(); j += 2)
+                centered &= painted[j] == painted[j + 1];
+            CHECK(centered && (i == 0) == (painted == plain));
+        }
+        in.set(1, 0);
+        in.set(2, 82);
+        run();
         load("Streamed.sfz");
         CHECK(strike(60, 127) == plain);
         load("Mac.sfz");

@@ -547,12 +547,10 @@ void Engine::note(const clap_event_note_t& e)
             break;
         case Green:
             a += .38f * amount;
-            v.pan -= .4f * amount;
             break;
         case Blue:
             v.shade -= .62f * amount;
             offset += .012f * amount;
-            v.pan += .42f * amount;
             break;
         case Violet:
             if (amount > 0)
