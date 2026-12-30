@@ -122,6 +122,11 @@ void Bank::prepare(double rate)
             up += std::max(0.f, env.toPitch);
         for (const auto& lfo : r.lfo)
             up += std::abs(lfo.toPitch);
+        float more = 0;
+        for (const auto& m : r.modulators)
+            if (m.target == 51 || m.target == 52 || (m.target >= 5 && m.target <= 7))
+                more += std::abs(m.amount) * (m.target == 51 ? 100 : 1);
+        up += std::min(more, 24000.f);
         double ratio = s.rate / rate * std::exp2(((top - r.root) * r.keytrack + r.tune + up) / 1200.);
         speeds[r.sample] = std::max(speeds[r.sample], ratio);
     }

@@ -37,6 +37,8 @@ struct Engine
     {
         const Region* region = nullptr;
         const Sample* sample = nullptr;
+        // The region's settings after this note's velocity and key.
+        Tones own;
         int key, ch, id, played, level, band, delay, remain, hold, decay, life, stage, settle;
         uint32_t serial;
         int64_t phase, step;
@@ -84,6 +86,7 @@ struct Engine
     void silence();
     int settling() const { return int(.045 * rate); }
     void note(const clap_event_note_t& e);
+    int follow(Voice& v, int velocity);
     void stop(int i);
     void release(int i);
     void midi(const clap_event_midi_t& e);

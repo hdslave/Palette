@@ -114,7 +114,7 @@ bool next(Voice& v)
         [[fallthrough]];
     case Decay:
         v.stage = SustainLevel;
-        v.env = v.region->sustain;
+        v.env = v.own.sustain;
         v.remain = INT32_MAX;
         return v.env >= quiet;
     case SustainLevel:
@@ -265,7 +265,8 @@ float Engine::contour(const Voice& v, int i, float at) const
 }
 void Engine::modulate(Voice& v, bool first)
 {
-    const auto& r = *v.region;
+    const auto& r = v.own;
+    const auto type = v.region->filter;
     const float at = float(first ? 0 : v.age + tick);
     float pitch = 0, cents = v.fc, volume = 0;
     for (int i = 0; i < 2; i++)
@@ -293,7 +294,7 @@ void Engine::modulate(Voice& v, bool first)
         const auto& vibrato = r.lfo[1];
         float seconds = float(at / rate) - vibrato.delay;
         if (seconds > 0)
-            pitch += 50 * wheel[v.ch] * triangle(seconds * (r.decibels ? vibrato.rate : 5.5f));
+            pitch += 50 * wheel[v.ch] * triangle(seconds * (v.region->decibels ? vibrato.rate : 5.5f));
     }
     pitch = std::clamp(pitch, -24000.f, 24000.f);
     if (pitch != v.warp)
@@ -314,17 +315,17 @@ void Engine::modulate(Voice& v, bool first)
     float s = t * (1 - q * (1.f / 6 - q * (1.f / 120 - q * (1.f / 5040 - q * (1.f / 362880)))));
     float c = 1 - q * (.5f - q * (1.f / 24 - q * (1.f / 720 - q * (1.f / 40320 - q * (1.f / 3628800)))));
     float b0, a1, a2 = 0;
-    if (r.filter >= LowPass1)
+    if (type >= LowPass1)
     {
         float k = 1 / (c + s);
-        b0 = (r.filter == LowPass1 ? s : c) * k;
+        b0 = (type == LowPass1 ? s : c) * k;
         a1 = (s - c) * k;
     }
     else
     {
         // No peak at 0 dB: the flattest curve.
-        float alpha = s * c * v.region->filterWidth, k = 1 / (1 + alpha);
-        b0 = (r.filter == LowPass ? s * s : r.filter == HighPass ? c * c : alpha) * k;
+        float alpha = s * c * r.filterWidth, k = 1 / (1 + alpha);
+        b0 = (type == LowPass ? s * s : type == HighPass ? c * c : alpha) * k;
         a1 = 2 * (2 * s * s - 1) * k;
         a2 = (1 - alpha) * k;
     }
@@ -376,7 +377,7 @@ void Engine::release(int i)
     if (v.moving)
     {
         for (int k = 0; k < 2; k++)
-            v.from[k] = v.region->env[k].used() ? contour(v, k, float(v.age)) : 0;
+            v.from[k] = v.own.env[k].used() ? contour(v, k, float(v.age)) : 0;
         v.releasedAt = v.age;
     }
     if (v.region->loop == Sustain)
@@ -446,6 +447,102 @@ void Engine::midi(const clap_event_midi_t& e)
             lift(true);
         break;
     }
+}
+namespace
+{
+// The SoundFont's concave curve: 0 at the bottom, 1 at the top, and all of its rise near the top.
+const struct Concave
+{
+    float at[128];
+    Concave()
+    {
+        for (int i = 0; i < 127; i++)
+            at[i] = std::min(1.f, -.41666667f * std::log10((127 - i) / 127.f));
+        at[127] = 1;
+    }
+} concave;
+// Where a velocity or a key stands on the curve that a modulator names: 0 to 1, or -1 to 1.
+float along(unsigned source, int velocity, int key)
+{
+    if (!(source & 255))
+        return 1;
+    const int value = (source & 255) == 2 ? velocity : key;
+    const int x = source & 256 ? 127 - value : value;
+    const bool both = source & 512;
+    if (source >> 10 == 0)
+        return both ? x * (1.f / 64) - 1 : x * (1.f / 128);
+    if (source >> 10 == 3)
+        return x >= 64 ? 1.f : both ? -1.f : 0.f;
+    const int span = both ? std::abs(2 * x - 127) : x;
+    const float y = source >> 10 == 1 ? concave.at[span] : 1 - concave.at[127 - span];
+    return both && x < 64 ? -y : y;
+}
+} // namespace
+// Lets the velocity and the key move the settings that the file says they move. Returns how many
+// frames later the sample starts.
+int Engine::follow(Voice& v, int velocity)
+{
+    float sum[61] = {};
+    for (const auto& m : v.region->modulators)
+    {
+        float x = m.amount * along(m.source, velocity, v.played) * along(m.scale, velocity, v.played);
+        sum[m.target] += m.absolute ? std::abs(x) : x;
+    }
+    auto& o = v.own;
+    auto stretch = [&](float& seconds, int id)
+    {
+        if (sum[id] != 0)
+            seconds = std::clamp(seconds * power2(std::clamp(sum[id], -24000.f, 24000.f) * (1.f / 1200)), 0.f, 100.f);
+    };
+    auto shift = [&](float& x, int id, float scale, float most)
+    {
+        if (sum[id] != 0)
+            x = std::clamp(x + sum[id] * scale, -most, most);
+    };
+    shift(o.tune, 51, 100, 24000);
+    shift(o.tune, 52, 1, 24000);
+    shift(o.pan, 17, .002f, 1);
+    if (sum[48] != 0)
+        o.gain = std::min(1.f, o.gain * power2(-.016609640474f * std::clamp(sum[48], -1440.f, 1440.f)));
+    stretch(o.delay, 33);
+    stretch(o.attack, 34);
+    stretch(o.hold, 35);
+    stretch(o.decay, 36);
+    if (sum[37] != 0)
+        o.sustain = std::min(1.f, o.sustain * power2(-.016609640474f * std::clamp(sum[37], -1440.f, 1440.f)));
+    stretch(o.release, 38);
+    shift(o.holdTrack, 39, 1, 1200);
+    shift(o.decayTrack, 40, 1, 1200);
+    if (sum[8] != 0)
+        o.cutoff = std::clamp(o.cutoff + sum[8], 1500.f, 13500.f);
+    if (sum[9] != 0)
+    {
+        o.resonance = std::clamp(o.resonance + .1f * sum[9], 0.f, 96.f);
+        o.filterGain = db(-.5f * o.resonance);
+        o.filterWidth = 1.4142136f * db(-o.resonance);
+    }
+    auto& env = o.env[0];
+    shift(env.toPitch, 7, 1, 12000);
+    shift(env.toFilter, 11, 1, 12000);
+    stretch(env.delay, 25);
+    stretch(env.attack, 26);
+    stretch(env.hold, 27);
+    stretch(env.decay, 28);
+    if (sum[29] != 0)
+        env.sustain = std::clamp(env.sustain - .001f * sum[29], 0.f, 1.f);
+    stretch(env.release, 30);
+    shift(env.holdTrack, 31, 1, 1200);
+    shift(env.decayTrack, 32, 1, 1200);
+    for (int i = 0; i < 2; i++)
+    {
+        auto& lfo = o.lfo[i];
+        shift(lfo.toPitch, 5 + i, 1, 12000);
+        stretch(lfo.delay, 21 + 2 * i);
+        stretch(lfo.rate, 22 + 2 * i);
+    }
+    shift(o.lfo[0].toFilter, 10, 1, 12000);
+    shift(o.lfo[0].toVolume, 13, .1f, 96);
+    return int(std::clamp(sum[0] + 32768 * sum[4], -1.e9f, 1.e9f));
 }
 void Engine::note(const clap_event_note_t& e)
 {
@@ -527,14 +624,18 @@ void Engine::note(const clap_event_note_t& e)
         v.region = &r;
         v.sample = &bank->samples[r.sample];
         v.played = r.fixed >= 0 ? r.fixed : key;
-        v.pitch = (v.played - r.root) * r.keytrack + r.tune;
+        const int hit = r.velocity >= 0 ? std::clamp(r.velocity, 0, 127) : vel;
+        v.own = r;
+        const int later = r.modulators.empty() ? 0 : follow(v, hit);
+        const Tones& own = v.own;
+        v.pitch = (v.played - r.root) * r.keytrack + own.tune;
         v.looping = r.loop >= Sustain;
-        float a = r.attack + param[Attack] * .001f, offset = param[Start] * .001f;
-        float u = (r.velocity >= 0 ? std::clamp(r.velocity, 0, 127) : vel) / 127.f;
-        v.amp = r.gain * std::sqrt(fade) *
+        float a = own.attack + param[Attack] * .001f, offset = param[Start] * .001f;
+        float u = hit / 127.f;
+        v.amp = own.gain * std::sqrt(fade) *
                 (1 - std::abs(r.veltrack) + std::abs(r.veltrack) * (r.veltrack >= 0 ? u * u : (1 - u) * (1 - u)));
         v.shade = -(1 - u) * .01f * param[Velocity];
-        v.pan = r.pan;
+        v.pan = own.pan;
         v.life = INT32_MAX;
         switch (stroke)
         {
@@ -560,7 +661,10 @@ void Engine::note(const clap_event_note_t& e)
             }
             break;
         }
-        int shift = std::min(int(v.sample->rate * offset), (v.looping ? r.loopEnd : r.end) - r.offset - 1);
+        int shift = int(v.sample->rate * offset);
+        if (!v.reverse)
+            shift = std::max(shift + later, -r.offset);
+        shift = std::min(shift, (v.looping ? r.loopEnd : r.end) - r.offset - 1);
         v.phase = one * (v.reverse ? r.end - 1 - shift : r.offset + shift);
         if (shift || v.reverse)
             a = std::max(a, .001f);
@@ -577,28 +681,28 @@ void Engine::note(const clap_event_note_t& e)
                 s *= std::exp2((60 - v.played) * track / 1200.f);
             return int(std::clamp(double(s), 0., 100.) * rate + .5);
         };
-        v.delay = frames(r.delay);
-        v.hold = frames(r.hold, r.holdTrack);
-        v.decay = frames(r.decay, r.decayTrack);
+        v.delay = frames(own.delay);
+        v.hold = frames(own.hold, own.holdTrack);
+        v.decay = frames(own.decay, own.decayTrack);
         v.remain = std::max(1, frames(a));
         v.attackInc = 1.f / v.remain;
-        v.floor = r.sustain;
+        v.floor = own.sustain;
         if (r.decibels && v.decay)
         {
             v.decayMul = std::exp(-11.512925f / v.decay);
-            v.decay = int(v.decay * std::clamp(-.2f * std::log10(std::max(r.sustain, 1.e-5f)), 0.f, 1.f));
+            v.decay = int(v.decay * std::clamp(-.2f * std::log10(std::max(own.sustain, 1.e-5f)), 0.f, 1.f));
             v.floor = 0;
         }
         else
             v.decayMul = v.decay ? std::exp(-6.907755f / v.decay) : 0;
         // Any shorter and the end of a note is a click.
-        float release = std::max(.008f, r.release * param[Release] * .01f);
+        float release = std::max(.008f, own.release * param[Release] * .01f);
         v.releaseMul = std::exp((r.decibels ? -11.512925f : -9.21034f) / std::max(1, frames(release)));
         v.releasedAt = -1;
         for (int i = 0; i < 2; i++)
-            if (r.env[i].used())
+            if (own.env[i].used())
             {
-                const auto& e = r.env[i];
+                const auto& e = own.env[i];
                 const float shape[] = {float(frames(e.delay)),
                                        float(frames(e.attack)),
                                        float(frames(e.hold, e.holdTrack)),
@@ -608,16 +712,20 @@ void Engine::note(const clap_event_note_t& e)
                 std::copy_n(shape, 6, v.shape[i]);
                 v.moving = true;
             }
-        for (const auto& lfo : r.lfo)
+        for (const auto& lfo : own.lfo)
             v.moving |= lfo.used();
         v.moving |= wheel[v.ch] > 0;
         v.filter = r.filter != Open;
+        // A cutoff that this note has moved out of hearing costs nothing.
+        if (!r.modulators.empty() && own.cutoff >= 13500 && own.resonance <= 0 && own.env[0].toFilter >= 0 &&
+            own.lfo[0].toFilter == 0)
+            v.filter = false;
         if (v.filter)
         {
             static constexpr float mid[] = {0, 2, -2, 0, 1, -1}, last[] = {0, 1, 1, -1, 0, 0};
             v.mid = mid[r.filter];
             v.last = last[r.filter];
-            v.fc = r.cutoff + u * r.filterVelocity + (v.played - r.filterCenter) * r.filterKey;
+            v.fc = own.cutoff + u * r.filterVelocity + (v.played - r.filterCenter) * r.filterKey;
         }
         if (v.filter || v.moving)
             modulate(v, true);
@@ -722,7 +830,7 @@ template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right
     const int64_t period = one * (z.loopEnd - z.loopStart);
     const auto table = kernels[v.band];
     const float floor = v.floor;
-    const bool fades = z.sustain < quiet;
+    const bool fades = v.own.sustain < quiet;
     int start = std::min(n, v.delay);
     v.delay -= start;
 #ifndef PALETTE_REFERENCE

@@ -604,6 +604,19 @@ int main(int argc, char** argv)
         in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
         render(4096);
         CHECK(run() == CLAP_PROCESS_SLEEP);
+        // The file's own lines: here the velocity opens the filter, from 23 dB down, and leaves the level alone.
+        auto loud = [&](int vel) { return 20 * std::log10(power(strike(60, vel), 0, 2000)); };
+        load("Moves.sf2");
+        const double full = loud(127);
+        CHECK(std::abs(full - loud(64)) < .2 && std::abs(full - loud(1) - 23.3) < .5);
+        for (int block : {1, 13, 37})
+            CHECK(strike(60, 20) == strike(60, 20, 8820, block));
+        // The second program adds the usual 96 dB of velocity to that.
+        tap(312, 62);
+        CHECK(std::abs(full - loud(127)) < .01 && std::abs(full - loud(64) - 11.9) < .2);
+        // Half a table is as good as the lines in it that are whole.
+        load("Torn.sf2");
+        CHECK(std::abs(loud(127) - loud(1)) < .01 && std::abs(full - loud(127) - 24) < 1);
         // The switches make no sound. The last one pressed chooses.
         load("Switch.sfz");
         CHECK(std::abs(freq(strike(60, 127, 2000), 0) - 880) < 25 && power(strike(24, 127), 0) == 0);

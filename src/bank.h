@@ -58,22 +58,38 @@ enum Filter
     LowPass1,
     HighPass1
 };
-struct Region
+// What the velocity and the key of a note may move. Each voice keeps its own.
+struct Tones
+{
+    float tune = 0, gain = 1, pan = 0;
+    float delay = 0, attack = 0, hold = 0, decay = 0, sustain = 1, release = .03f;
+    float holdTrack = 0, decayTrack = 0;
+    // The cutoff in cents above 8.176 Hz and the peak there in dB.
+    float cutoff = 13500, resonance = 0, filterGain = 1, filterWidth = 1.4142136f;
+    Envelope env[2];
+    Lfo lfo[3];
+};
+// One line of a SoundFont's own table: this much more of a setting, along a curve of the velocity or the key.
+struct Modulator
+{
+    uint16_t source = 0, scale = 0;
+    uint8_t target = 0;
+    bool absolute = false;
+    float amount = 0;
+};
+struct Region : Tones
 {
     int sample = 0, lo = 0, hi = 127, lv = 0, hv = 127, root = 60, fixed = -1, velocity = -1;
     int offset = 0, end = 0, loopStart = 0, loopEnd = 0;
     Loop loop = Dry;
     int group = 0, offBy = 0, round = 1, position = 1;
     int fadeInLo = 0, fadeInHi = 0, fadeOutLo = 127, fadeOutHi = 127;
-    float tune = 0, keytrack = 100, gain = 1, pan = 0, veltrack = 1;
-    float delay = 0, attack = 0, hold = 0, decay = 0, sustain = 1, release = .03f;
+    float keytrack = 100, veltrack = 1;
     Filter filter = Open;
-    // The cutoff in cents above 8.176 Hz, the peak there in dB, and what a full velocity and each key add.
-    float cutoff = 13500, resonance = 0, filterGain = 1, filterWidth = 1.4142136f, filterVelocity = 0, filterKey = 0;
+    // What a full velocity and each key add to the cutoff, in cents.
+    float filterVelocity = 0, filterKey = 0;
     int filterCenter = 60;
-    Envelope env[2];
-    Lfo lfo[3];
-    float holdTrack = 0, decayTrack = 0;
+    vector<Modulator> modulators;
     // SoundFont envelopes fall in decibels: 100 dB over the given time, down to the sustain level.
     bool decibels = false;
     // Plays when the note's draw lands in here, and when its key switch is the one pressed last.

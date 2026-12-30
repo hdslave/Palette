@@ -21,13 +21,56 @@ struct Zone
 {
     std::array<int, 61> v{};
     uint64_t mask = 0;
+    vector<Modulator> modulators;
     bool has(int id) const { return mask & (uint64_t(1) << id); }
     int get(int id, int def = 0) const { return has(id) ? v[id] : def; }
 };
+// The settings that a note's velocity and key can move here.
+bool movable(int target)
+{
+    return target == 0 || (target >= 4 && target <= 11) || target == 13 || target == 17 ||
+           (target >= 21 && target <= 40) || target == 48 || target == 51 || target == 52;
+}
+// The velocity, the key or no controller at all. Those stay put for as long as the note sounds.
+bool settled(unsigned source)
+{
+    const unsigned index = source & 255;
+    return (index == 0 || index == 2 || index == 3) && source >> 10 <= 3;
+}
+Modulator* find(vector<Modulator>& list, const Modulator& m)
+{
+    for (auto& x : list)
+        if (x.source == m.source && x.scale == m.scale && x.target == m.target && x.absolute == m.absolute)
+            return &x;
+    return nullptr;
+}
 struct Layer
 {
-    Table headers, bags, gens;
+    Table headers, bags, gens, mods;
     int link;
+    // A line replaces the one with the same source and target from the global zone. A line that
+    // cannot be read costs no more than itself.
+    void modulators(Zone& z, unsigned bag) const
+    {
+        const unsigned end = std::min<unsigned>(u16(bags[bag + 1] + 2), mods.size());
+        for (unsigned i = u16(bags[bag] + 2), n = 0; i < end && n < 128; i++, n++)
+        {
+            const auto* p = mods[i];
+            const unsigned target = u16(p + 2), transform = u16(p + 8);
+            Modulator m;
+            m.source = uint16_t(u16(p));
+            m.scale = uint16_t(u16(p + 6));
+            m.target = uint8_t(target);
+            m.absolute = transform == 2;
+            m.amount = float(s16(p + 4));
+            if (target > 60 || !movable(int(target)) || !settled(m.source) || !settled(m.scale) || (transform && transform != 2))
+                continue;
+            if (auto* old = find(z.modulators, m))
+                old->amount = m.amount;
+            else if (z.modulators.size() < 32)
+                z.modulators.push_back(m);
+        }
+    }
     // Each global generator is inherited unless overridden by a local one.
     template <class Visit> void zones(unsigned index, Visit visit, int& budget) const
     {
@@ -50,6 +93,7 @@ struct Layer
                 z.mask |= uint64_t(1) << id;
                 z.v[id] = (id == 43 || id == 44 || id == 41 || id == 53) ? int(u16(g + 2)) : s16(g + 2);
             }
+            modulators(z, i);
             if (z.has(link))
                 visit(z);
             else if (i == first)
@@ -84,8 +128,15 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
         check(c.len % width == 0 && c.len / width <= 65536, "Bad SF2 table");
         return Table{file.bytes(c), width};
     };
-    const Layer presets{read("phdr", 38), read("pbag", 4), read("pgen", 4), 41};
-    const Layer instruments{read("inst", 22), read("ibag", 4), read("igen", 4), 53};
+    // Files without modulators, or with a damaged table of them, play all the same.
+    auto lines = [&](const char* name)
+    {
+        Chunk c = table[name];
+        c.len = std::min<uint32_t>(c.len / 10, 65536) * 10;
+        return Table{c.len ? file.bytes(c) : Bytes(), 10};
+    };
+    const Layer presets{read("phdr", 38), read("pbag", 4), read("pgen", 4), lines("pmod"), 41};
+    const Layer instruments{read("inst", 22), read("ibag", 4), read("igen", 4), lines("imod"), 53};
     const Table sh = read("shdr", 46);
     Chunk hi = table["smpl"], low = table["sm24"];
     check(hi.len > 1, "Invalid SF2 samples");
@@ -212,6 +263,34 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             r.release = seconds(sum(38, -12000));
             r.holdTrack = std::clamp(sum(39), -1200, 1200);
             r.decayTrack = std::clamp(sum(40), -1200, 1200);
+            // The instrument's own lines count in full and the program's are added to them. Every
+            // instrument starts out with 96 dB of velocity, and most say what they want instead.
+            Modulator velocity;
+            velocity.source = 0x502;
+            velocity.target = 48;
+            velocity.amount = 960;
+            r.modulators = {velocity};
+            for (const auto& m : z.modulators)
+                if (auto* old = find(r.modulators, m))
+                    old->amount = m.amount;
+                else
+                    r.modulators.push_back(m);
+            for (const auto& m : p.modulators)
+                if (auto* old = find(r.modulators, m))
+                    old->amount += m.amount;
+                else
+                    r.modulators.push_back(m);
+            // Those 96 dB are the square that every other sound here follows.
+            r.veltrack = r.modulators.front().amount == 960 ? 1 : 0;
+            if (r.veltrack)
+                r.modulators.erase(r.modulators.begin());
+            r.modulators.erase(std::remove_if(r.modulators.begin(), r.modulators.end(),
+                                              [](const Modulator& m) { return m.amount == 0; }),
+                               r.modulators.end());
+            r.modulators.shrink_to_fit();
+            for (const auto& m : r.modulators)
+                if (m.target >= 8 && m.target <= 11)
+                    r.filter = LowPass;
             check(b.regions.size() < 4096, "Over 4096 regions");
             b.regions.push_back(r);
         };

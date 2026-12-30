@@ -107,6 +107,21 @@ fade=gen(33,-32768)+gen(34,-32768)+gen(35,-32768)+gen(36,1200)+gen(37,200)+gen(3
 pf=chunk('phdr',header('Fade',0,0)+header('EOP',0,1))+chunk('pbag',bag(0,1))+chunk('pmod',bytes(10))+chunk('pgen',gen(41,0)+gen(0,0))
 pf+=chunk('inst',pack('<20sH20sH',b'Fade',0,b'EOI',1))+chunk('ibag',bag(0,9))+chunk('imod',bytes(10))+chunk('igen',fade+gen(0,0))
 (dir/'Fade.sf2').write_bytes(bank(pf+chunk('shdr',sample('Soft',0)+bytes(46))))
+# Two programs on one instrument behind a low filter. Its lines take the velocity off the level and give it to the
+# filter, and the second program adds the usual level back. A line on a pedal and one with no known target do nothing.
+def mod(source,target,amount,scale=0):
+    return pack('<HHhHH',source,target,amount,scale,0)
+def pairs(*x):
+    return b''.join(pack('<HH',*v) for v in x)
+dim=gen(33,-32768)+gen(34,-32768)+gen(35,-32768)+gen(8,4500)+gen(54,1)+gen(53,0)
+lines=chunk('imod',mod(0x502,48,0)+mod(2,8,9600)+mod(0xc0,8,9000)+mod(2,99,500)+bytes(10))
+pm=chunk('phdr',header('Moves',0,0)+header('Louder',1,1)+header('EOP',0,2))+chunk('pbag',pairs((0,0),(1,0),(2,1)))
+pm+=chunk('pmod',mod(0x502,48,960)+bytes(10))+chunk('pgen',gen(41,0)+gen(41,0)+gen(0,0))
+pm+=chunk('inst',pack('<20sH20sH',b'Moves',0,b'EOI',1))+chunk('ibag',pairs((0,0),(6,4)))+lines+chunk('igen',dim+gen(0,0))
+pm+=chunk('shdr',sample('Soft',0)+bytes(46))
+(dir/'Moves.sf2').write_bytes(bank(pm))
+# The same with its table cut off in the middle of the second line: the first still counts.
+(dir/'Torn.sf2').write_bytes(bank(pm.replace(lines,chunk('imod',lines[8:23]))))
 import shutil,subprocess
 if shutil.which('flac'):
     subprocess.run(['flac','--silent','--force','--no-padding','--no-seektable','--force-raw-format',

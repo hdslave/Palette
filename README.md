@@ -22,7 +22,7 @@ if [ -d "$module" ]; then module="$module/Contents/MacOS/Palette"; fi
 build/host/probe "$module"
 ```
 
-Fixtures use synthetic test signals. An installed flac encoder adds a compressed sample test. The probe checks sound, state, event timing, screen updates, damaged and unusual files, decays, filters, MIDI controllers, failed loads and concurrent bank changes. Append a scene name and repeat count for a timed run, for example `dense 60`. Other scenes include solo, octet, unity, sf2, seam, sweep, filter and split followed by an optional automation spacing. Compare the first output line for equal-length runs with and without `-DPALETTE_REFERENCE=ON`. Timing in a desktop process does not establish SP-16 capacity.
+Fixtures use synthetic test signals. An installed flac encoder adds a compressed sample test. The probe checks sound, state, event timing, screen updates, damaged and unusual files, decays, filters, a SoundFont's velocity rules, MIDI controllers, failed loads and concurrent bank changes. Append a scene name and repeat count for a timed run, for example `dense 60`. Other scenes include solo, octet, unity, sf2, seam, sweep, filter and split followed by an optional automation spacing. Compare the first output line for equal-length runs with and without `-DPALETTE_REFERENCE=ON`. Timing in a desktop process does not establish SP-16 capacity.
 
 ## Implementation
 
