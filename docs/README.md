@@ -14,8 +14,8 @@
 | Ivory • white | Natural | The instrument without added paint. Use it to clear a step. |
 | Impasto • red | Drive | Saturation that brings out an accent. |
 | Stipple • yellow | Short | A short stroke. Turn Depth up for a tighter cutoff. |
-| Sfumato • green | Swell | A slower attack with a lean to the left. Hold the note. |
-| Glaze • blue | Soft | A darker sound to the right, starting a little way into the sample. |
+| Sfumato • green | Swell | A slower attack. Hold the note. |
+| Glaze • blue | Soft | A darker sound that starts a little way into the sample. |
 | Reverse • violet | Reverse | Plays back from the end without looping. Start skips past silence at the tail. |
 
 ## Paint a rhythm

@@ -18,7 +18,7 @@ constexpr int W = 780, H = 285;
 constexpr int X[] = {503, 412, 414, 494, 582, 622}, Y[] = {222, 198, 97, 52, 67, 142};
 const char* const effects[] = {"Natural", "Drive", "Short", "Swell", "Soft", "Reverse"};
 const char* const lines[] = {"As recorded",        "Drives the accents", "Quick, short hits",
-                             "Swells, leans left", "Darker, leans right", "Plays backwards"};
+                             "A slow attack",      "A darker sound",     "Plays backwards"};
 constexpr uint32_t colors[] = {0xfffff8db, 0xfffd4321, 0xffffc42a, 0xff237c52, 0xff3756ab, 0xff874790};
 constexpr uint32_t ink = 0xff000000, black = ink, light = 0xffffe398, cream = 0xffffffff, face = 0xffc0c0c0,
                    shadow = 0xff808080, navy = 0xff000080, paper = 0xffffffe1;
@@ -193,9 +193,9 @@ void artNote(Canvas& c, int n)
                                  {"Seurat - La Grande Jatte", "From a distance, the eye blends tiny dots of",
                                   "different colors into one.", "Alternate short hits and held notes."},
                                  {"Leonardo - Mona Lisa", "Thin layers of paint soften the edges of the",
-                                  "face like a veil of smoke.", "Hold a chord as it swells to the left."},
+                                  "face like a veil of smoke.", "Hold a chord and let it swell."},
                                  {"Van Eyck - The Arnolfini Portrait", "In the green dress, Van Eyck blotted the glaze",
-                                  "to shape the folds.", "Soften a bright hit and move it right."},
+                                  "to shape the folds.", "Soften a bright hit."},
                                  {"Printmaking - Woodcut", "Lift the paper off the inked block. The print",
                                   "mirrors the carved design.", "Play a short sample from the end."}};
     const auto& note = cards[n];
