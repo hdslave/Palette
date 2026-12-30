@@ -62,19 +62,25 @@ Sample wave(Bank& b, const string& path)
     check(((code == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (code == 3 && bits == 32)) &&
               (nc == 1 || nc == 2) && stride == nc * bits / 8 && rate >= 400 && rate <= 384000,
           "Unsupported WAV");
-    check(pcm.len % stride == 0);
     int n = int(pcm.len / stride);
     b.reservePCM(n, nc);
     Sample s;
     s.rate = rate;
-    if (smpl.len >= 60)
+    if (smpl.len >= 36)
     {
         uint8_t h[60];
-        f.read(smpl.pos, h, 60);
-        if (u32(h + 28) > 0 && u32(h + 40) == 0 && u32(h + 44) <= u32(h + 48) && u32(h + 48) < unsigned(n))
+        f.read(smpl.pos, h, std::min(smpl.len, 60u));
+        if (u32(h + 12) < 128)
+        {
+            // The pitch fraction is unsigned: the part of a semitone that lies above the note.
+            s.root = int(u32(h + 12));
+            s.fine = float(-100. / 4294967296. * u32(h + 16));
+        }
+        if (smpl.len >= 60 && u32(h + 28) > 0 && u32(h + 40) == 0 && u32(h + 44) < u32(h + 48) &&
+            u32(h + 48) <= unsigned(n))
         {
             s.begin = int(u32(h + 44));
-            s.end = int(u32(h + 48)) + 1;
+            s.end = std::min(int(u32(h + 48)) + 1, n);
         }
     }
     Level l;
@@ -114,7 +120,7 @@ Sample wave(Bank& b, const string& path)
 string fullPath(const string& path)
 {
     char out[PATH_MAX];
-    check(path.size() < PATH_MAX && realpath(path.c_str(), out), "Missing SFZ file or sample");
+    need(path.size() < PATH_MAX && realpath(path.c_str(), out), "Missing SFZ file or sample");
     return out;
 }
 string lower(string s)
@@ -139,19 +145,21 @@ string trim(const string& s)
         return {};
     return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
 }
+// The number a value starts with, kept in range. Text behind it, such as a unit, is left alone.
 double number(const string& s, double lo, double hi)
 {
     char* p = nullptr;
     double x = strtod(s.c_str(), &p);
-    check(p != s.c_str() && !*p && std::isfinite(x) && x >= lo && x <= hi, "Bad SFZ value");
-    return x;
+    need(p != s.c_str() && std::isfinite(x), "Bad SFZ value");
+    return std::clamp(x, lo, hi);
 }
-int key(string s)
+// A note by number or name. -1 stands for "no key": such a region waits for something else than a note.
+int key(const string& text)
 {
-    s = lower(s);
+    string s = lower(text);
     size_t i = string("c d ef g a b").find(s[0]);
     if (i == string::npos)
-        return int(number(s, 0, 127));
+        return int(number(s, -1, 127));
     int k = int(i);
     size_t p = 1;
     if (s[p] == '#')
@@ -164,24 +172,47 @@ int key(string s)
         k--;
         p++;
     }
-    k += (int(number(s.substr(p), -2, 10)) + 1) * 12;
-    check(k >= 0 && k <= 127, "Bad note name");
-    return k;
+    return std::clamp(k + (int(number(s.substr(p), -2, 10)) + 1) * 12, 0, 127);
 }
+// "locc64" with "locc" gives 64. -1 when the name is not that opcode.
+int controller(const string& name, const char* prefix)
+{
+    size_t n = strlen(prefix);
+    if (name.compare(0, n, prefix) || name.size() == n || name.size() > n + 3 ||
+        name.find_first_not_of("0123456789", n) != string::npos)
+        return -1;
+    return atoi(name.c_str() + n);
+}
+enum Origin
+{
+    Global,
+    Master,
+    Group,
+    Origins
+};
 struct Zone
 {
     Region r;
     string sample;
-    int mode = -1;
-    float transpose = 0, fine = 0;
+    int mode = -1, swLo = 0, swHi = 127, swFirst = -1;
+    // Levels and tunings that the enclosing headers add to the region's own.
+    float volume = 0, amplitude = 1, transpose = 0, fine = 0, wait = 0;
+    std::array<float, Origins> moreVolume{}, moreAmplitude{{1, 1, 1}}, moreFine{};
+    std::map<int, std::pair<float, float>> conditions;
+    float cutoff = 0;
+    Filter filter = LowPass;
+    bool rootFromSample = false, everyKey = true;
+    const char* never = nullptr;
 };
 struct Parser
 {
     Bank& b;
-    string base, root, prefix;
+    string base, root, prefix, why;
     std::map<string, int> ids;
     std::map<string, string> defines;
+    std::map<int, float> controllers{{7, 100}, {10, 64}, {11, 127}};
     size_t total = 0, opcodes = 0;
+    int shift[2]{};
     Zone global, master, group, z;
     string section;
     Parser(Bank& bank, const string& path) : b(bank), base(directory(fullPath(path))), root(base)
@@ -194,29 +225,135 @@ struct Parser
     string resolve(string name)
     {
         std::replace(name.begin(), name.end(), '\\', '/');
-        check(!name.empty() && name[0] != '/' && name.find(':') == string::npos, "Use relative SFZ paths");
+        need(!name.empty() && name[0] != '/' && name.find(':') == string::npos, "Use relative SFZ paths");
         auto path = fullPath(base + name);
-        check(path.compare(0, root.size(), root) == 0, "Sample outside library");
+        need(path.compare(0, root.size(), root) == 0, "Sample outside library");
         return path;
+    }
+    int sample(const string& name)
+    {
+        auto file = resolve(prefix + name);
+        auto it = ids.find(file);
+        if (it == ids.end())
+        {
+            const size_t before = b.bytes;
+            int id = -1;
+            try
+            {
+                b.samples.push_back(ext(file) == "flac" ? flac(b, file) : wave(b, file));
+                id = int(b.samples.size()) - 1;
+            }
+            catch (const Full&)
+            {
+                throw;
+            }
+            catch (const std::runtime_error& e)
+            {
+                b.bytes = before;
+                if (why.empty())
+                    why = e.what();
+            }
+            it = ids.emplace(file, id).first;
+        }
+        need(it->second >= 0, "Damaged sample");
+        return it->second;
     }
     void emit()
     {
         if (section != "region")
             return;
-        check(!z.sample.empty(), "Region without sample");
-        auto file = resolve(prefix + z.sample);
-        auto it = ids.emplace(file, int(b.samples.size()));
-        if (it.second)
-            b.samples.push_back(ext(file) == "flac" ? flac(b, file) : wave(b, file));
+        try
+        {
+            region();
+        }
+        catch (const Skip& e)
+        {
+            b.lost++;
+            if (why.empty())
+                why = e.what();
+        }
+    }
+    void region()
+    {
         auto r = z.r;
-        r.sample = it.first->second;
+        need(!z.never, z.never);
+        need(!z.sample.empty(), "Region without sample");
+        for (const auto& c : z.conditions)
+        {
+            auto it = controllers.find(c.first);
+            float now = it == controllers.end() ? 0 : it->second;
+            if (now < c.second.first || now > c.second.second)
+                return;
+        }
+        // Generated waves are not played. Silence is not missed.
+        if (z.sample == "*silence" || r.end < 0)
+            return;
+        need(z.sample[0] != '*', "Generated SFZ waves");
+        need(r.lo >= 0 && r.hi >= 0, "Regions without a key");
+        if (r.lo > r.hi || r.lv > r.hv || r.position > r.round)
+            return;
+        r.sample = sample(z.sample);
         const auto& s = b.samples[r.sample];
+        const int n = int(s.levels[0].left.size()), move = 12 * shift[0] + shift[1];
+        r.end = r.end ? std::min(r.end, n) : n;
+        need(r.offset < r.end, "Offset past the sample");
         r.loop = z.mode < 0 ? (s.end ? Continuous : Dry) : Loop(z.mode);
-        if (z.r.loopStart < 0)
-            r.loopStart = s.begin;
-        if (!r.loopEnd)
-            r.loopEnd = s.end ? s.end : (r.end ? r.end : int(s.levels[0].left.size()));
-        check(r.position <= r.round, "Bad round robin");
+        if (r.loop >= Sustain)
+        {
+            if (r.loopStart < 0)
+                r.loopStart = s.begin;
+            r.loopEnd = std::min(r.loopEnd ? r.loopEnd : s.end ? s.end : r.end, r.end);
+            if (r.loopEnd <= r.loopStart || r.loopEnd <= r.offset)
+                r.loop = Dry;
+        }
+        if (r.loop < Sustain)
+            r.loopStart = r.loopEnd = 0;
+        float fine = 0, volume = z.volume, amplitude = z.amplitude;
+        if (z.rootFromSample && s.root >= 0)
+        {
+            r.root = s.root;
+            fine = s.fine;
+        }
+        else
+            r.root += move;
+        if (!z.everyKey)
+        {
+            r.lo += move;
+            r.hi = std::min(r.hi + move, 127);
+            if (r.hi < std::max(r.lo, 0))
+                return;
+            r.lo = std::max(r.lo, 0);
+        }
+        for (int i = 0; i < Origins; i++)
+        {
+            fine += z.moreFine[i];
+            volume += z.moreVolume[i];
+            amplitude *= z.moreAmplitude[i];
+        }
+        r.tune = 100 * z.transpose + z.fine + fine;
+        r.gain = gain(volume) * amplitude;
+        r.delay += z.wait;
+        r.filter = z.cutoff > 0 ? z.filter : Open;
+        r.cutoff = 1200 * std::log2(std::max(z.cutoff, 1.f) / 8.176f);
+        if (r.switchKey >= 0)
+        {
+            int lo = std::clamp(z.swLo + move, 0, 127), hi = std::clamp(z.swHi + move, 0, 127);
+            r.switchKey = std::clamp(r.switchKey + move, 0, 127);
+            size_t i = 0;
+            while (i < b.switches.size() && (b.switches[i].lo != lo || b.switches[i].hi != hi))
+                i++;
+            need(i < 8, "Over 8 sets of key switches");
+            if (i == b.switches.size())
+            {
+                b.switches.push_back({lo, hi, -1, {}});
+                // Without a stated choice the first articulation is on: pads that stay silent look broken.
+                b.switches[i].first = r.switchKey;
+            }
+            if (z.swFirst >= 0)
+                b.switches[i].first = std::clamp(z.swFirst + move, 0, 127);
+            b.switches[i].used[r.switchKey] = true;
+            r.switches = int(i);
+        }
         check(b.regions.size() < 4096, "Over 4096 regions");
         b.regions.push_back(r);
     }
@@ -248,28 +385,182 @@ struct Parser
     }
     void op(const string& k, const string& x)
     {
-        if (section == "control")
+        try
         {
-            if (k == "default_path")
-                prefix = x;
-            else
-                b.skipped++;
-            return;
+            if (section == "control")
+                setting(k, x);
+            else if (section == "global" || section == "master" || section == "group" || section == "region")
+                zone(k, x);
         }
+        catch (const Skip&)
+        {
+            b.skipped++;
+        }
+    }
+    void setting(const string& k, const string& x)
+    {
+        int cc = controller(k, "set_cc"), fine = controller(k, "set_hdcc");
+        if (k == "default_path")
+            prefix = x;
+        else if (k == "octave_offset")
+            shift[0] = int(number(x, -10, 10));
+        else if (k == "note_offset")
+            shift[1] = int(number(x, -127, 127));
+        else if (cc >= 0)
+            controllers[cc] = float(number(x, 0, 127));
+        else if (fine >= 0)
+            controllers[fine] = float(number(x, 0, 1) * 127);
+        else if (k.rfind("label_", 0) != 0)
+            b.skipped++;
+    }
+    // Opcodes that keep a region quiet until something this player does not follow, by what it is.
+    static const char* waiting(const string& k, const string& x)
+    {
+        if (k == "trigger")
+            return x == "attack" || x == "first" ? nullptr : "Only attack triggers";
+        if (k == "sw_down" || k == "sw_previous")
+            return "Held key switches";
+        for (auto prefix : {"on_locc", "on_hicc", "start_locc", "start_hicc", "on_lohdcc", "on_hihdcc", "start_lohdcc",
+                            "start_hihdcc"})
+            if (controller(k, prefix) >= 0)
+                return "Controller triggers";
+        return nullptr;
+    }
+    bool condition(const string& k, const string& x)
+    {
+        int lo = controller(k, "locc"), hi = controller(k, "hicc");
+        float scale = 1;
+        if (lo < 0 && hi < 0)
+        {
+            lo = controller(k, "lohdcc");
+            hi = controller(k, "hihdcc");
+            scale = 127;
+        }
+        // Bend and pressure rest at zero, like a controller nobody has moved.
+        static const char* const resting[][2] = {
+            {"lobend", "hibend"}, {"lochanaft", "hichanaft"}, {"lopolyaft", "hipolyaft"}};
+        for (int i = 0; i < 3; i++)
+        {
+            if (k == resting[i][0])
+                lo = 1000 + i;
+            if (k == resting[i][1])
+                hi = 1000 + i;
+        }
+        if (lo < 0 && hi < 0)
+            return false;
+        float v = float(number(x, -8192, 8192)) * scale;
+        auto& c = z.conditions.emplace(std::max(lo, hi), std::make_pair(-8192.f, 8192.f)).first->second;
+        (lo >= 0 ? c.first : c.second) = v;
+        return true;
+    }
+    // fileg_, pitcheg_, pitchlfo_, fillfo_ and amplfo_.
+    bool movement(const string& k, const string& x)
+    {
+        static const char* const envs[] = {"fileg_", "pitcheg_"};
+        static const char* const waves[] = {"pitchlfo_", "fillfo_", "amplfo_"};
+        auto val = [&](double lo, double hi) { return float(number(x, lo, hi)); };
+        for (int i = 0; i < 2; i++)
+        {
+            size_t n = strlen(envs[i]);
+            if (k.compare(0, n, envs[i]))
+                continue;
+            auto& e = z.r.env[i];
+            string rest = k.substr(n);
+            if (rest == "delay")
+                e.delay = val(0, 100);
+            else if (rest == "attack")
+                e.attack = val(0, 100);
+            else if (rest == "hold")
+                e.hold = val(0, 100);
+            else if (rest == "decay")
+                e.decay = val(0, 100);
+            else if (rest == "sustain")
+                e.sustain = val(0, 100) * .01f;
+            else if (rest == "release")
+                e.release = val(0, 100);
+            else if (rest == "depth")
+                (i ? e.toPitch : e.toFilter) = val(-12000, 12000);
+            else
+                return false;
+            return true;
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            size_t n = strlen(waves[i]);
+            if (k.compare(0, n, waves[i]))
+                continue;
+            auto& w = z.r.lfo[i];
+            string rest = k.substr(n);
+            if (rest == "delay")
+                w.delay = val(0, 100);
+            else if (rest == "fade")
+                w.fade = val(0, 100);
+            else if (rest == "freq")
+                w.rate = val(0, 20);
+            else if (rest == "depth" && i == 2)
+                w.toVolume = val(-10, 10);
+            else if (rest == "depth")
+                (i ? w.toFilter : w.toPitch) = val(-12000, 12000);
+            else
+                return false;
+            return true;
+        }
+        return false;
+    }
+    // group_volume and the like: a level or tuning that belongs to one enclosing header.
+    bool enclosing(const string& k, const string& x)
+    {
+        static const char* const names[] = {"global_", "master_", "group_"};
+        for (int i = 0; i < Origins; i++)
+        {
+            size_t n = strlen(names[i]);
+            if (k.compare(0, n, names[i]))
+                continue;
+            string rest = k.substr(n);
+            if (rest == "volume")
+                z.moreVolume[i] = float(number(x, -144, 24));
+            else if (rest == "amplitude")
+                z.moreAmplitude[i] = float(number(x, 0, 1000)) * .01f;
+            else if (rest == "tune")
+                z.moreFine[i] = float(number(x, -9600, 9600));
+            else
+                return false;
+            return true;
+        }
+        return false;
+    }
+    void zone(const string& k, const string& x)
+    {
         auto& r = z.r;
         auto val = [&](double lo, double hi) { return float(number(x, lo, hi)); };
         auto vel = [&]() { return int(number(x, 0, 127)); };
-        auto frame = [&]() { return int(number(x, 0, 2147483646)); };
+        auto frame = [&](int lo = 0) { return int(number(x, lo, 2147483646)); };
         if (k == "sample")
             z.sample = x;
         else if (k == "key")
+        {
             r.lo = r.hi = r.root = key(x);
+            z.rootFromSample = z.everyKey = false;
+        }
         else if (k == "lokey")
+        {
             r.lo = key(x);
+            // -1 to a key above is the bottom of the keyboard. -1 to -1 is no key at all.
+            if (r.lo < 0 && r.hi >= 0 && r.hi < 127)
+                r.lo = 0;
+            z.everyKey = false;
+        }
         else if (k == "hikey")
+        {
             r.hi = key(x);
+            z.everyKey = false;
+        }
         else if (k == "pitch_keycenter")
-            r.root = key(x);
+        {
+            z.rootFromSample = x == "sample";
+            if (!z.rootFromSample)
+                r.root = std::max(0, key(x));
+        }
         else if (k == "lovel")
             r.lv = vel();
         else if (k == "hivel")
@@ -282,6 +573,20 @@ struct Parser
             r.fadeOutLo = vel();
         else if (k == "xfout_hivel")
             r.fadeOutHi = vel();
+        else if (k == "lorand")
+            r.randLo = val(0, 1);
+        else if (k == "hirand")
+            r.randHi = val(0, 1);
+        else if (k == "sw_lokey")
+            z.swLo = std::max(0, key(x));
+        else if (k == "sw_hikey")
+            z.swHi = std::max(0, key(x));
+        else if (k == "sw_last")
+            r.switchKey = key(x);
+        else if (k == "sw_default")
+            z.swFirst = key(x);
+        else if (k == "sw_label")
+            ;
         else if (k == "pitch_keytrack")
             r.keytrack = val(-1200, 1200);
         else if (k == "transpose")
@@ -289,13 +594,37 @@ struct Parser
         else if (k == "tune" || k == "pitch")
             z.fine = val(-9600, 9600);
         else if (k == "volume")
-            r.gain = gain(val(-144, 24));
+            z.volume = val(-144, 24);
+        else if (k == "amplitude")
+            z.amplitude = val(0, 1000) * .01f;
         else if (k == "pan")
             r.pan = val(-100, 100) * .01f;
         else if (k == "amp_veltrack")
             r.veltrack = val(-100, 100) * .01f;
         else if (k == "cutoff")
-            r.cutoff = val(0, 96000);
+            z.cutoff = val(0, 96000);
+        else if (k == "resonance")
+            r.resonance = val(0, 40);
+        else if (k == "fil_keytrack")
+            r.filterKey = val(0, 1200);
+        else if (k == "fil_keycenter")
+            r.filterCenter = std::max(0, key(x));
+        else if (k == "fil_veltrack")
+            r.filterVelocity = val(-9600, 9600);
+        else if (k == "fil_type")
+        {
+            // The steeper low-passes play as the 12 dB one. A shape without a match stays open.
+            z.filter = x == "lpf_1p"   ? LowPass1
+                       : x == "hpf_1p" ? HighPass1
+                       : x == "hpf_2p" ? HighPass
+                       : x == "bpf_2p" ? BandPass
+                       : x.compare(0, 3, "lpf") ? Open
+                                                : LowPass;
+            if (z.filter == Open)
+                b.skipped++;
+        }
+        else if (k == "delay")
+            z.wait = val(0, 100);
         else if (k == "ampeg_delay")
             r.delay = val(0, 100);
         else if (k == "ampeg_attack")
@@ -311,40 +640,100 @@ struct Parser
         else if (k == "offset")
             r.offset = frame();
         else if (k == "end")
-            r.end = frame() + 1;
+        {
+            int last = frame(-1);
+            r.end = last < 0 ? -1 : last + 1;
+        }
         else if (k == "loop_start" || k == "loopstart")
             r.loopStart = frame();
         else if (k == "loop_end" || k == "loopend")
-            r.loopEnd = frame() + 1;
+        {
+            int last = frame();
+            r.loopEnd = last ? last + 1 : 0;
+        }
         else if (k == "loop_mode" || k == "loopmode")
         {
-            if (x == "no_loop")
-                z.mode = Dry;
-            else if (x == "one_shot")
-                z.mode = Once;
-            else if (x == "loop_continuous")
-                z.mode = Continuous;
-            else if (x == "loop_sustain")
-                z.mode = Sustain;
-            else
-                check(false, "Unknown loop mode");
+            static const char* const modes[] = {"no_loop", "one_shot", "loop_sustain", "loop_continuous"};
+            int found = -1;
+            for (int i = 0; i < 4; i++)
+                if (x == modes[i])
+                    found = i;
+            need(found >= 0, "Unknown loop mode");
+            z.mode = found;
         }
-        else if (k == "group")
-            r.group = frame();
+        else if (k == "group" || k == "polyphony_group")
+            r.group = frame(-2147483647);
         else if (k == "off_by" || k == "offby")
-            r.offBy = frame();
+            r.offBy = frame(-2147483647);
         else if (k == "seq_length")
             r.round = int(number(x, 1, 128));
         else if (k == "seq_position")
             r.position = int(number(x, 1, 128));
+        else if (auto what = waiting(k, x))
+            z.never = what;
         else if (k == "trigger")
-            check(x == "attack", "Only attack triggers");
-        else if (k == "lorand" || k == "hirand" || k.rfind("sw_", 0) == 0 || k.rfind("locc", 0) == 0 ||
-                 k.rfind("hicc", 0) == 0)
-            check(false, "Unsupported region switch");
+            z.never = nullptr;
+        else if (!movement(k, x) && !condition(k, x) && !enclosing(k, x))
+            b.skipped++;
+    }
+    // Every $name, by the longest one that is defined. "$KEYS" with only $KEY defined is its value and an S.
+    string expand(const string& text)
+    {
+        if (text.find('$') == string::npos)
+            return text;
+        string out;
+        for (size_t i = 0; i < text.size();)
+        {
+            size_t n = 1;
+            while (text[i] == '$' && i + n < text.size() && ident(text[i + n]))
+                n++;
+            auto it = defines.end();
+            while (n > 1 && (it = defines.find(text.substr(i, n))) == defines.end())
+                n--;
+            if (n > 1)
+                out += it->second;
+            else
+                out += text[i];
+            i += n;
+            check(out.size() < 2048, "SFZ value too long");
+        }
+        return out;
+    }
+    void directive(const string& line, size_t& p, int depth)
+    {
+        if (line.rfind("#include", 0) == 0)
+        {
+            auto a = line.find('"'), d = line.rfind('"');
+            try
+            {
+                need(a != string::npos && a < d, "Bad SFZ include");
+                File part(resolve(expand(line.substr(a + 1, d - a - 1))));
+                parse(part, depth + 1);
+            }
+            catch (const Skip& e)
+            {
+                b.lost++;
+                if (why.empty())
+                    why = e.what();
+            }
+        }
+        else if (line.rfind("#define", 0) == 0)
+        {
+            // Two words. What follows them on the line, a comment or another opcode, is read as usual.
+            auto name = line.find_first_not_of(" \t", 7), stop = line.find_first_of(" \t", name);
+            auto value = line.find_first_not_of(" \t", stop), end = line.find_first_of(" \t\r", value);
+            if (name == string::npos || line[name] != '$' || value == string::npos)
+            {
+                b.skipped++;
+                return;
+            }
+            end = std::min(end, line.size());
+            check(defines.size() < 1024 && end < 1024, "Too many SFZ macros");
+            defines[line.substr(name, stop - name)] = expand(line.substr(value, end - value));
+            p -= line.size() - end;
+        }
         else
             b.skipped++;
-        r.tune = 100 * z.transpose + z.fine;
     }
     // Paths can include whitespace. A new assignment, not the first space,
     // ends an unquoted sample name. Nested includes share the mapping context.
@@ -356,7 +745,10 @@ struct Parser
         check(text.find('\0') == string::npos, "Bad SFZ encoding");
         if (text.compare(0, 3, "\xef\xbb\xbf") == 0)
             text.erase(0, 3);
+        // Old Mac files end a line with a lone CR.
+        std::replace(text.begin(), text.end(), '\r', '\n');
         size_t p = 0;
+        auto name = [](char c) { return ident(c) || c == '$'; };
         while (p < text.size())
         {
             while (p < text.size() && blank(text[p]))
@@ -368,55 +760,54 @@ struct Parser
                 p = std::min(text.find('\n', p), text.size());
                 continue;
             }
+            if (text.compare(p, 2, "/*") == 0)
+            {
+                p = text.find("*/", p + 2);
+                p = p == string::npos ? text.size() : p + 2;
+                continue;
+            }
             if (text[p] == '#')
             {
-                size_t end = std::min(text.find('\n', p), text.size());
-                string line = trim(text.substr(p, end - p));
+                size_t end = std::min(text.find_first_of("\r\n", p), text.size());
+                string line = text.substr(p, end - p);
                 p = end;
-                if (line.rfind("#include", 0) == 0)
-                {
-                    auto a = line.find('"'), d = line.rfind('"');
-                    check(a < d && d != string::npos);
-                    File part(resolve(line.substr(a + 1, d - a - 1)));
-                    parse(part, depth + 1);
-                }
-                else if (line.rfind("#define", 0) == 0)
-                {
-                    auto rest = trim(line.substr(7));
-                    auto eq = rest.find_first_of(" \t");
-                    check(eq != string::npos && defines.size() < 1024 && rest.size() < 1024);
-                    defines[rest.substr(0, eq)] = trim(rest.substr(eq + 1));
-                }
-                else
-                    check(false, "Unknown SFZ directive");
+                directive(line, p, depth);
                 continue;
             }
             check(++opcodes < 100000, "Too many SFZ opcodes");
             if (text[p] == '<')
             {
                 auto e = text.find('>', p);
-                check(e != string::npos && e - p < 64, "Malformed header");
+                if (e == string::npos || e - p >= 64)
+                {
+                    b.skipped++;
+                    p++;
+                    continue;
+                }
                 header(lower(trim(text.substr(p + 1, e - p - 1))));
                 p = e + 1;
                 continue;
             }
             size_t start = p;
-            while (ident(text[p]))
+            while (name(text[p]))
                 p++;
-            string k = lower(text.substr(start, p - start));
-            while (blank(text[p]))
+            string k = lower(expand(text.substr(start, p - start)));
+            while (text[p] == ' ' || text[p] == '\t')
                 p++;
-            check(!k.empty() && text[p] == '=', "Bad SFZ opcode");
+            if (k.empty() || text[p] != '=')
+            {
+                // A stray word or character.
+                b.skipped++;
+                p += k.empty() && p == start;
+                continue;
+            }
             p++;
-            while (blank(text[p]))
+            while (text[p] == ' ' || text[p] == '\t')
                 p++;
             start = p;
-            bool quoted = text[p] == '"';
+            bool quoted = text[p] == '"' && text.find('"', p + 1) != string::npos;
             if (quoted)
-            {
                 p = text.find('"', ++start);
-                check(p != string::npos, "Bad quotation");
-            }
             else
             {
                 while (p < text.size() && text[p] != '<' && text[p] != '\n' && text.compare(p, 2, "//") != 0)
@@ -426,10 +817,10 @@ struct Parser
                         size_t a = p;
                         while (blank(text[a]) && text[a] != '\n')
                             a++;
-                        if (k != "sample" && k != "default_path")
+                        if ((k != "sample" && k != "default_path") || text.compare(a, 2, "/*") == 0)
                             break;
                         size_t t = a;
-                        while (ident(text[t]))
+                        while (name(text[t]))
                             t++;
                         while (blank(text[t]) && text[t] != '\n')
                             t++;
@@ -442,30 +833,13 @@ struct Parser
                 }
             }
             check(p - start <= 2048, "SFZ value too long");
-            string value = trim(text.substr(start, p - start));
+            string value = trim(expand(text.substr(start, p - start)));
             p += quoted;
-            if (value.find('$') != string::npos)
+            if (value.empty() && k != "default_path")
             {
-                string expanded;
-                for (size_t i = 0; i < value.size();)
-                {
-                    if (value[i] != '$')
-                        expanded += value[i++];
-                    else
-                    {
-                        size_t j = i + 1;
-                        while (ident(value[j]))
-                            j++;
-                        auto it = defines.find(value.substr(i, j - i));
-                        check(it != defines.end(), "Unknown SFZ macro");
-                        expanded += it->second;
-                        i = j;
-                    }
-                    check(expanded.size() < 2048);
-                }
-                value = expanded;
+                b.skipped++;
+                continue;
             }
-            check(!value.empty() || k == "default_path", "Empty SFZ value");
             op(k, value);
         }
     }
@@ -477,6 +851,10 @@ void sfz(Bank& b, File& f, const string& path)
     parser.group.r.loopStart = parser.master.r.loopStart = parser.global.r.loopStart = -1;
     parser.parse(f);
     parser.emit();
+    for (auto& set : b.switches)
+        if (!set.used[set.first])
+            set.first = int(std::find(set.used.begin(), set.used.end(), true) - set.used.begin());
+    check(!b.regions.empty(), parser.why.empty() ? "No playable regions" : parser.why.c_str());
     string name = leaf(path);
     b.patches.push_back({name.substr(0, name.size() - 4)});
 }

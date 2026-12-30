@@ -29,7 +29,34 @@ struct Level
 struct Sample
 {
     int rate = 44100, begin = 0, end = 0;
+    // The note a WAV says it was recorded at, or -1, and the cents to correct it by.
+    int root = -1;
+    float fine = 0;
     vector<Level> levels;
+};
+// Moves pitch and filter over a note: straight lines, in seconds, from 0 up to 1 and on to the sustain level.
+struct Envelope
+{
+    float delay = 0, attack = 0, hold = 0, decay = 0, sustain = 1, release = 0;
+    float holdTrack = 0, decayTrack = 0;
+    float toPitch = 0, toFilter = 0; // cents at its top
+    bool used() const { return toPitch != 0 || toFilter != 0; }
+};
+// A triangle wave that starts over with each note.
+struct Lfo
+{
+    float delay = 0, fade = 0, rate = 0;
+    float toPitch = 0, toFilter = 0, toVolume = 0; // cents, cents and dB either way
+    bool used() const { return toPitch != 0 || toFilter != 0 || toVolume != 0; }
+};
+enum Filter
+{
+    Open,
+    LowPass,
+    HighPass,
+    BandPass,
+    LowPass1,
+    HighPass1
 };
 struct Region
 {
@@ -39,8 +66,19 @@ struct Region
     int group = 0, offBy = 0, round = 1, position = 1;
     int fadeInLo = 0, fadeInHi = 0, fadeOutLo = 127, fadeOutHi = 127;
     float tune = 0, keytrack = 100, gain = 1, pan = 0, veltrack = 1;
-    float delay = 0, attack = 0, hold = 0, decay = 0, sustain = 1, release = .03f, cutoff = 0;
+    float delay = 0, attack = 0, hold = 0, decay = 0, sustain = 1, release = .03f;
+    Filter filter = Open;
+    // The cutoff in cents above 8.176 Hz, the peak there in dB, and what a full velocity and each key add.
+    float cutoff = 13500, resonance = 0, filterGain = 1, filterWidth = 1.4142136f, filterVelocity = 0, filterKey = 0;
+    int filterCenter = 60;
+    Envelope env[2];
+    Lfo lfo[3];
     float holdTrack = 0, decayTrack = 0;
+    // SoundFont envelopes fall in decibels: 100 dB over the given time, down to the sustain level.
+    bool decibels = false;
+    // Plays when the note's draw lands in here, and when its key switch is the one pressed last.
+    float randLo = 0, randHi = 1;
+    int switches = -1, switchKey = -1;
     // One 48-frame wrap window per channel at the original sample rate.
     vector<float> seam;
 };
@@ -54,19 +92,28 @@ struct Patch
     string name;
     int bank = 0, number = 0;
 };
+// Keys that choose an articulation and make no sound of their own.
+struct Switches
+{
+    int lo = 0, hi = 127, first = -1;
+    std::array<bool, 128> used{};
+};
 struct Bank
 {
     vector<Sample> samples;
     vector<Region> regions;
     std::array<vector<unsigned short>, 128> keys;
     vector<Patch> patches;
-    int selected = 0, skipped = 0;
+    vector<Switches> switches;
+    // Opcodes nobody here follows, and zones, regions or samples that had to be left out.
+    int selected = 0, skipped = 0, lost = 0;
     size_t bytes = 0;
     void reservePCM(int frames, int channels);
     void prepare(double rate);
 };
 struct File;
-std::unique_ptr<Bank> load(const string& path, int index, double rate);
+// With a step, a SoundFont program that cannot play makes way for the next one in that direction.
+std::unique_ptr<Bank> load(const string& path, int index, double rate, int step = 0);
 string leaf(const string& path);
 string directory(const string& path);
 string ext(const string& path);

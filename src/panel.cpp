@@ -235,6 +235,11 @@ void daub(Canvas& c, Rect r, int pigment, int dim = 0)
             c.fill({r.x + i, r.y + j, 1, 1},
                    blend(picture(X[pigment] - r.w / 2 + i, Y[pigment] - r.h / 2 + j), face, dim));
 }
+void tick(Canvas& c, int x, int y, uint32_t color)
+{
+    c.line(x, y + 4, x + 4, y + 9, color, 3);
+    c.line(x + 4, y + 9, x + 11, y, color, 3);
+}
 void edged(Canvas& c, int x, int y, const char* s, uint32_t color, uint32_t edge)
 {
     for (int j = -2; j <= 2; j += 2)
@@ -299,8 +304,15 @@ void Palette::files(const string& dir)
             break;
         }
     }
-    std::sort(list.begin(), list.end(), [](const Item& a, const Item& b)
-              { return a.folder != b.folder ? a.folder > b.folder : a.name < b.name; });
+    std::sort(list.begin(), list.end(),
+              [](const Item& a, const Item& b)
+              {
+                  if (a.folder != b.folder)
+                      return a.folder > b.folder;
+                  // As a person would: capitals make no difference.
+                  int order = strcasecmp(a.name.c_str(), b.name.c_str());
+                  return order ? order < 0 : a.name < b.name;
+              });
     for (size_t i = 0; i < list.size(); i++)
         if (folder + list[i].name == path)
             focus = int(i);
@@ -450,7 +462,10 @@ bool Palette::action(int id)
         if (page == Notes)
             return turn(id == Prev ? -1 : 1);
         if (display && rows() > 1)
-            choose(path, (selected + rows() + (id == Prev ? -1 : 1)) % rows());
+        {
+            const int step = id == Prev ? -1 : 1;
+            choose(path, (selected + rows() + step) % rows(), false, step);
+        }
         break;
     case PatchName:
         if (display && rows() > 1)
@@ -489,7 +504,7 @@ bool Palette::action(int id)
     }
     case Cancel:
         page = Main;
-        status = display ? (display->skipped ? "Partial SFZ" : "") : "Missing file";
+        status = remark();
         break;
     case Up:
         if (page == Files && folder.size() > (root + "Samples/").size() && folder.find(root + "Samples/") == 0)
@@ -517,7 +532,7 @@ bool Palette::action(int id)
         else if (list[focus].folder)
             files(folder + list[focus].name + "/");
         else
-            choose(folder + list[focus].name, 0);
+            choose(folder + list[focus].name, 0, false, 1);
         break;
     }
     screenChanged();
@@ -630,8 +645,7 @@ uint32_t Palette::draw(const sixteen_screen_surface_t& s, bool force, sixteen_sc
             raised(c, checkBox, true);
             if (running)
             {
-                c.line(25, 196, 29, 201, ink, 3);
-                c.line(29, 201, 36, 192, ink, 3);
+                tick(c, 25, 192, ink);
             }
             c.text(51, 190, "Sequence", 2, ink);
             if (remote)
@@ -759,6 +773,8 @@ uint32_t Palette::draw(const sixteen_screen_surface_t& s, bool force, sixteen_sc
             else
                 snprintf(id, sizeof id, "%03d.%03d", display->patches[i].bank, display->patches[i].number);
             c.text(29, y + 14, id, 2, i == focus ? cream : navy);
+            if (page == Files ? folder + name == path : i == selected)
+                tick(c, 119, y + 15, i == focus ? cream : ink);
             c.text(142, y + 14, shortName(name, 600).c_str(), 2, i == focus ? cream : ink);
         }
         button(c, {14, 233, 127, 39}, page == Files ? "Up" : "Back");

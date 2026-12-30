@@ -83,7 +83,9 @@ const clap_plugin_note_ports_t notes = {[](const clap_plugin_t*, bool in) -> uin
                                             if (!in || i || !p)
                                                 return false;
                                             *p = {};
-                                            p->supported_dialects = p->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+                                            p->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+                                            // The pedal and the wheel have no other way in.
+                                            p->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
                                             strcpy(p->name, "Keys");
                                             return true;
                                         }};
@@ -96,7 +98,7 @@ const sixteen_plugin_sample_menu_t menu = {
         try
         {
             auto& s = Palette::self(p);
-            if (s.choose(path, 0))
+            if (s.choose(path, 0, false, 1))
                 return true;
             if (why && n)
                 snprintf(why, n, "%s", s.status.c_str());
@@ -169,7 +171,12 @@ bool Palette::preset(const char* key)
         hostPresetLoad_->on_error(host_, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key, 0, "Unknown study");
     return false;
 }
-bool Palette::choose(string name, int index, bool recall)
+// What the title bar adds about the loaded instrument.
+const char* Palette::remark() const
+{
+    return !display ? "Missing file" : !display->lost ? "" : ext(path) == "sf2" ? "Partial SF2" : "Partial SFZ";
+}
+bool Palette::choose(string name, int index, bool recall, int step)
 {
     std::unique_ptr<Bank> bank;
     collect();
@@ -179,9 +186,8 @@ bool Palette::choose(string name, int index, bool recall)
     {
         if (!name.empty() && (name[0] != '/' || !validPath(name)))
             throw std::runtime_error("Invalid location");
-        bank = load(name, index, sampleRate_);
-        if (bank->skipped)
-            status = "Partial SFZ";
+        bank = load(name, index, sampleRate_, step);
+        index = bank->selected;
     }
     catch (const std::exception& e)
     {
@@ -199,6 +205,9 @@ bool Palette::choose(string name, int index, bool recall)
     path = std::move(name);
     page = Main;
     display = bank.get();
+    prepared = sampleRate_;
+    if (display)
+        status = remark();
     slots[back] = std::move(bank);
     back = int(mailbox.exchange(unsigned(back) | 4u, std::memory_order_acq_rel) & 3u);
     slots[back].reset();
@@ -276,7 +285,8 @@ bool Palette::onActivate(double rate)
     for (int i = 0; i < Count; i++)
         engine.param[i] = float(value(i));
     onReset();
-    return choose(path, selected, true);
+    // Stopping and starting again at the same rate needs no second reading of the file.
+    return (display && prepared == rate) || choose(path, selected, true);
 }
 void Palette::onReset()
 {
@@ -297,8 +307,7 @@ clap_process_status Palette::onProcess(const clap_process_t* p)
     if (mailbox.load(std::memory_order_acquire) & 4)
     {
         front = int(mailbox.exchange(unsigned(front), std::memory_order_acq_rel) & 3u);
-        engine.bank = slots[front].get();
-        onReset();
+        engine.adopt(slots[front].get());
         if (host_->request_callback)
             host_->request_callback(host_);
     }

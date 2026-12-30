@@ -21,9 +21,9 @@
 ## Paint a rhythm
 
 1. Choose a paint, then tap one or more of the eight numbers to apply it. Check **Sequence** to turn it on. The steps are grayed out while it is off.
-2. Play a series of notes. Each new onset uses the next paint. A chord that starts together takes one step. Holding a note or leaving a rest keeps the same place.
+2. Play a series of notes. Each new onset uses the next paint. Notes played within 30 ms of each other count as one chord and take one step. The same key struck again always takes the next one. Holding a note or leaving a rest keeps the same place.
 3. Try a three-step pattern of Ivory, Stipple and Impasto against a four-hit phrase. Set **Steps** to 3. Listen to the accent shift with each repeat.
-4. Use DriftOS MIDI FX for note generation and timing. The paints follow the resulting hits. Transport start, a global note reset or switching the sequence off and back on returns to the first step.
+4. Use DriftOS MIDI FX for note generation and timing. The paints follow the resulting hits. Starting the song, going back to its beginning, a global note reset or switching the sequence off and back on returns to the first step.
 
 With **Sequence** checked, the paint you pick edits the pattern. Uncheck it to play that paint directly. Depth at zero bypasses all paint effects. Reverse is either on or off.
 
@@ -44,7 +44,7 @@ Tap **Parameters** for the second set of six controls. The button stays pressed 
 | 5 | **Start** skips up to 150 ms of source audio | **Pressure** adds gain and opens the tone as pressure rises |
 | 6 | **Level** sets the output from −48 to +6 dB | **Shift** moves the played key by up to three octaves |
 
-The parameters accept automation. Changes to pitch mapping, paint, start and envelope times affect new notes. Tone, pressure sensitivity and level also work on held notes. For expressive pads, take Tone down to 65%, add a little Vel color and try aftertouch. Pressure and bend depend on the events the host sends. Lower Level for dense chords.
+The parameters accept automation. Changes to pitch mapping, paint, start and envelope times affect new notes. Tone, pressure sensitivity and level also work on held notes. For expressive pads, take Tone down to 65%, add a little Vel color and try aftertouch. From a MIDI keyboard Palette also follows the sustain pedal and the mod wheel, which adds vibrato. Pressure, bend, pedal and wheel depend on the events the host sends. Lower Level for dense chords.
 
 ## Bring your own instruments
 
@@ -53,16 +53,17 @@ Extract the SP-16 ZIP. Copy the two items inside it, `Palette.clap` and the `Pal
 Put your .sf2 banks or .sfz instruments under `Samples/`. Preserve the layout of each kit, including its referenced samples and includes. For example, an instrument at `Samples/Pastel/Keys.sfz` with `sample=Waves/C4.wav` needs `Samples/Pastel/Waves/C4.wav`.
 
 * **Browse** opens the plug-in's own file list. Tap a row or use the selector and Open. **Up** returns one level. **DriftOS files** opens the DriftOS browser. Choose an SF2 or SFZ there, then tap the back arrow to play it in Palette. The button carries the name of the app that runs Palette and is hidden if that app has no browser. A check mark identifies the loaded file. Instrument files have no waveform preview. DriftOS 0.0.7 and earlier list only audio there, so use Palette’s own **Browse** list.
-* For a SoundFont, tap the name to see programs or use the arrows to step through them. For an SFZ, tap its name to reopen the folder. **Studies** opens the list of built-in sounds. If a file was loaded, Ochre Keys plays until you choose another. Changing the sound this way preserves the paints. Loading a factory preset from the host resets the controls and pattern.
+* For a SoundFont, tap the name to see programs or use the arrows to step through them. The arrows skip a program that cannot be played. For an SFZ, tap its name to reopen the folder. **Studies** opens the list of built-in sounds. If a file was loaded, Ochre Keys plays until you choose another. Changing the sound this way preserves the paints. Loading a factory preset from the host resets the controls and pattern.
 * When saving a project or preset, Palette remembers the instrument location, program index, settings and paint sequence. Keep the files in place. Stick paths are relative to the stick, so they can move with the project. A missing instrument recalls silently. Restore the files and tap the name to retry, or choose a replacement. A rejected file picked manually leaves the previous sound in place.
 
 ## Format and memory limits
 
-This version implements a subset of both formats. It holds the selected instrument in RAM and loads on the main thread. A large instrument may pause the interface while opening. Changing instruments ends existing voices. The decoded PCM budget is 48 MiB per program, including filtered octaves, sample prefixes and loop data. Switching programs temporarily needs additional RAM. Each instance has 16 sample voices. Layers and paired SF2 channels each use voices. The player accepts up to 4,096 programs, 4,096 regions and 256 regions per key.
+This version implements a subset of both formats. It holds the selected instrument in RAM and loads on the main thread. A large instrument may pause the interface while opening. Changing instruments fades out the notes that are playing. The decoded PCM budget is 48 MiB per program, including filtered octaves, sample prefixes and loop data. Switching programs temporarily needs additional RAM. Each instance has 16 sample voices. Layers and paired SF2 channels each use voices. The player accepts up to 4,096 programs, 4,096 regions and 256 regions per key.
 
-* **SoundFont 2** reads uncompressed 16-bit and 24-bit sample planes, preset and instrument zones, velocity and key ranges, pitch correction, tuning, attenuation, pan, volume envelopes, static cutoff, exclusive classes and continuous or sustain loops. SF3, ROM samples, modulator tables, modulation envelopes, LFOs and effects sends are outside this version. Filter and envelope responses can differ from other players.
-* **SFZ** reads mono and stereo PCM WAV at 8, 16, 24 or 32 bits, float32 WAV and native FLAC. Supports control default_path, global, master, group, region, includes, simple defines, key and velocity mapping, velocity crossfades, gain, pan, tuning, offset, end, forward loops, one-shots, amplitude envelope stages, cutoff, round robin and choke groups. Keep relative audio and include paths inside the Samples tree. Outside that tree, references must stay under the instrument's folder. C4 is MIDI 60.
-* **Partial SFZ** means an unrecognized opcode or header was skipped. Key switches, random and CC range selectors, and non-attack triggers can prevent a load. There is no disk streaming, scripting or external effects engine.
+* **SoundFont 2** reads uncompressed 16-bit and 24-bit sample planes, preset and instrument zones, velocity and key ranges, pitch correction, tuning, attenuation, pan, volume envelopes, the resonant low-pass filter, the modulation envelope, both LFOs, exclusive classes and continuous or sustain loops. SF3, ROM samples, modulator tables and effects sends are outside this version. Levels follow the common hardware reading of attenuation, which is gentler than the written one. Filter and envelope responses can still differ from other players.
+* **SFZ** reads mono and stereo PCM WAV at 8, 16, 24 or 32 bits, float32 WAV and native FLAC. Supports control default_path, note and octave offsets, global, master, group, region, includes, simple defines, key and velocity mapping, velocity crossfades, key switches, random layers, round robin, gain, pan, tuning, delay, offset, end, forward loops, one-shots, choke groups, the amplitude, filter and pitch envelopes, vibrato, filter and volume LFOs, and one filter per region: low-pass, high-pass or band-pass with resonance, keyboard and velocity tracking. Keep relative audio and include paths inside the Samples tree. Outside that tree, references must stay under the instrument's folder. C4 is MIDI 60.
+* **Partial SF2** or **Partial SFZ** means that some of the file could not be played and was left out, such as a sound whose sample is missing. The rest plays. Settings that Palette does not know are ignored. Conditions on controllers are read once, at the values the file starts with. Regions that wait for a key to be released or for a pedal are left silent. There is no disk streaming, scripting or external effects engine.
+* A release is at least 8 ms long, and a choke or a change of sound fades within about 17 ms, so neither clicks.
 
 ## Explore the collection
 

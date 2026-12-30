@@ -153,6 +153,7 @@ int main(int argc, char** argv)
             clap_event_note_t note;
             clap_event_param_value_t par;
             clap_event_note_expression_t exp;
+            clap_event_midi_t midi;
         };
         vector<Item> items;
         clap_input_events_t list{this,
@@ -176,6 +177,12 @@ int main(int argc, char** argv)
             Item a{};
             a.exp = {{sizeof(a.exp), 0, 0, CLAP_EVENT_NOTE_EXPRESSION, 0}, what, id, 0, 0, -1, value};
             items.push_back(a);
+        }
+        void midi(int status, int a, int b)
+        {
+            Item x{};
+            x.midi = {{sizeof(x.midi), 0, 0, CLAP_EVENT_MIDI, 0}, 0, {uint8_t(status), uint8_t(a), uint8_t(b)}};
+            items.push_back(x);
         }
     } in;
     clap_output_events_t results{nullptr, [](const clap_output_events_t*, const clap_event_header_t*) { return true; }};
@@ -253,7 +260,7 @@ int main(int argc, char** argv)
     if (argc > 2)
     {
         string scene = argv[2];
-        load(scene == "sf2" ? "Acrylic.sf2" : scene == "seam" ? "Edge.sfz" : "Layer.sfz");
+        load(scene == "sf2" ? "Acrylic.sf2" : scene == "seam" ? "Edge.sfz" : scene == "filter" ? "Sweep.sfz" : "Layer.sfz");
         uint32_t hash = 2166136261u;
         int repeats = argc > 3 ? atoi(argv[3]) : 1;
         ns.reserve(repeats * 192);
@@ -436,12 +443,35 @@ int main(int argc, char** argv)
         CHECK(pitched == strike(67, 127, 8820, 37));
         CHECK(std::abs(freq(strike(84, 127), 0) - 1760) <= 5);
         CHECK(std::abs(freq(strike(48, 127), 0) - 220) <= 5);
-        for (auto bad : {"Broken.sf2", "Short.sf2", "Range.sf2", "Cycle.sfz", "Loop.sfz", "Bad.sfz", "Escape.sfz",
-                         "Missing.sfz", "Unknown.sfz"})
+        for (auto bad : {"Short.sf2", "Cycle.sfz", "Escape.sfz", "Missing.sfz", "Unknown.sfz"})
         {
             load(bad, false);
             CHECK(save() == saved && strike(60, 127) == l);
         }
+        // One bad zone or value costs itself, not the instrument.
+        load("Range.sf2");
+        CHECK(power(strike(60, 50), 0) == 0 && strike(60, 127) == b);
+        snap("partial");
+        load("Bad.sfz");
+        strike(60, 127, 64);
+        load("Loop.sfz");
+        strike(60, 127, 64);
+        // A bank whose first program is damaged opens at the next one, and the arrows step over it.
+        load("Broken.sf2");
+        CHECK(strike(60, 127) == c);
+        tap(312, 62);
+        CHECK(strike(60, 127) == c);
+        load("Plain.sfz");
+        auto plain = strike(60, 127);
+        load("Streamed.sfz");
+        CHECK(strike(60, 127) == plain);
+        load("Mac.sfz");
+        CHECK(strike(60, 127) == plain);
+        load("Mixed.sfz");
+        CHECK(strike(60, 127) == plain && power(strike(61, 127), 0) > power(plain, 0));
+        load("Shift.sfz");
+        CHECK(std::abs(freq(strike(72, 127, 4000), 0) - 440) < 14 && power(strike(60, 127), 0) == 0);
+        load("Layer.sfz");
         CHECK(!restore(saved.substr(0, saved.size() - 1)) && save() == saved);
         string lost = saved;
         lost.replace(lost.find("Layer"), 5, "never");
@@ -466,8 +496,128 @@ int main(int argc, char** argv)
         in.expression(CLAP_NOTE_EXPRESSION_PRESSURE, 1, 1);
         CHECK(power(render(4410), 0) > power(normal, 0) * 1.2);
         in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_CHOKE);
-        render(192);
+        render(1024);
         CHECK(run() == CLAP_PROCESS_SLEEP);
+        // The host's MIDI: bend, pressure, the pedal and the wheel.
+        load("Plain.sfz");
+        p->reset(p);
+        in.midi(0xe0, 0, 0);
+        in.note();
+        CHECK(std::abs(freq(render(22050), 0) - 392) <= 3);
+        load("Plain.sfz");
+        in.note();
+        auto low2 = render(22050);
+        CHECK(std::abs(freq(low2, 0) - 392) <= 3); // the wheel is still down after a change of sound
+        in.midi(0xe0, 0, 64);
+        run();
+        CHECK(std::abs(freq(render(22050), 0) - 440) <= 3);
+        p->reset(p);
+        in.midi(0xb0, 64, 127);
+        in.note();
+        run();
+        in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+        render(8820);
+        CHECK(power(render(4410), 0) > .05);
+        in.midi(0xb0, 64, 0);
+        render(8820);
+        CHECK(run() == CLAP_PROCESS_SLEEP);
+        in.midi(0xb0, 64, 127);
+        in.note();
+        run();
+        in.note(-1, 0, -1, 0, CLAP_EVENT_NOTE_OFF);
+        in.items.back().note.channel = in.items.back().note.port_index = -1;
+        render(8820);
+        CHECK(run() == CLAP_PROCESS_SLEEP); // the host's stop is stronger than a foot
+        p->reset(p);
+        in.midi(0xb0, 1, 127);
+        run();
+        CHECK(strike(60, 127) == plain); // reset lets the wheel go
+        in.midi(0xb0, 1, 127);
+        in.note();
+        CHECK(render(8820) != plain);
+        // Cutting a loud low note is a short fade, never a jump.
+        auto jump = [](const vector<float>& x)
+        {
+            float most = 0;
+            for (size_t i = 2; i < x.size(); i++)
+                most = std::max(most, std::abs(x[i] - x[i - 2]));
+            return most;
+        };
+        for (int how = 0; how < 3; how++)
+        {
+            strike(36, 127, 4410);
+            auto before = render(100);
+            if (how == 0)
+                in.note(36, 0, 1, 0, CLAP_EVENT_NOTE_CHOKE);
+            if (how == 1)
+            {
+                in.note(-1, 0, -1, 0, CLAP_EVENT_NOTE_CHOKE);
+                in.items.back().note.channel = in.items.back().note.port_index = -1;
+            }
+            if (how == 2)
+                load("Plain.sfz");
+            auto after = render(1024);
+            before.insert(before.end(), after.begin(), after.end());
+            CHECK(jump(before) < .02 && run() == CLAP_PROCESS_SLEEP);
+        }
+        // Decibels fall in a straight line: 50 a second, to rest at -20, then 50 a second again.
+        load("Fade.sf2");
+        auto peak = [](const vector<float>& x, double seconds)
+        {
+            float most = 0;
+            for (size_t i = size_t(seconds * 44100) * 2, n = i + 400; i < n; i++)
+                most = std::max(most, std::abs(x[i]));
+            return 20 * std::log10(most);
+        };
+        auto fade = strike(60, 127, 44100);
+        const double top = peak(fade, 0.0);
+        CHECK(std::abs(top - peak(fade, .2) - 10) < .3 && std::abs(top - peak(fade, .9) - 20) < .3);
+        CHECK(fade == strike(60, 127, 44100, 37));
+        in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+        fade = render(44100);
+        CHECK(std::abs(peak(fade, .1) - peak(fade, .5) - 20) < .3);
+        render(44100);
+        CHECK(run() == CLAP_PROCESS_SLEEP);
+        // A 440 Hz tone two octaves above a 12 dB filter loses 24 dB. With an envelope it opens first.
+        load("Dull.sfz");
+        CHECK(std::abs(20 * std::log10(power(strike(60, 127), 0, 2000) / power(plain, 0, 2000)) + 24) < 1);
+        load("Sweep.sfz");
+        auto sweep = strike(60, 127, 44100);
+        CHECK(peak(sweep, .02) > peak(sweep, .8) + 15);
+        for (int block : {1, 13, 37})
+            CHECK(sweep == strike(60, 127, 44100, block));
+        in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+        render(4096);
+        CHECK(run() == CLAP_PROCESS_SLEEP);
+        // The switches make no sound. The last one pressed chooses.
+        load("Switch.sfz");
+        CHECK(std::abs(freq(strike(60, 127, 2000), 0) - 880) < 25 && power(strike(24, 127), 0) == 0);
+        in.note(60);
+        CHECK(std::abs(freq(render(4000), 0) - 440) < 14);
+        CHECK(std::abs(freq(strike(60, 127, 2000), 0) - 880) < 25); // reset: the file's own choice
+        load("Chance.sfz");
+        auto draws = [&]()
+        {
+            p->reset(p);
+            string s;
+            for (int i = 0; i < 24; i++)
+            {
+                in.note(60, 1, i);
+                s += freq(render(2000), 0) > 600 ? 'b' : 'a';
+                render(3000);
+            }
+            return s;
+        };
+        auto drawn = draws();
+        CHECK(drawn.find('a') != string::npos && drawn.find('b') != string::npos && drawn == draws());
+        // Stopping and starting the plug-in needs no second look at the file.
+        load("Plain.sfz");
+        p->stop_processing(p);
+        p->deactivate(p);
+        string there = root + "Samples/Plain.sfz", away = there + ".away";
+        CHECK(!rename(there.c_str(), away.c_str()));
+        CHECK(p->activate(p, 44100, 1, 64) && p->start_processing(p) && strike(60, 127) == plain);
+        CHECK(!rename(away.c_str(), there.c_str()));
         load("Round.sfz");
         p->reset(p);
         in.note();
@@ -540,7 +690,36 @@ int main(int argc, char** argv)
         run();
         snap("restart");
         CHECK(lit(0) && !lit(1));
+        // The same start while the plug-in slept through the stop: only the song position tells.
+        transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+        transport.song_pos_beats = 8 * CLAP_BEATTIME_FACTOR;
+        render(2048);
+        in.note(62, 1, 5);
+        render(4096);
+        snap("later");
+        CHECK(!lit(0));
+        transport.song_pos_beats = 0;
+        in.note(61, 1, 6);
+        run();
+        snap("restart");
+        CHECK(lit(0) && !lit(1));
         process.transport = nullptr;
+        // Fingers never land together. A chord spread over 20 ms takes one step, a roll on one key a step each.
+        p->reset(p);
+        for (int i = 0; i < 4; i++)
+        {
+            in.note(60 + 3 * i, 1, 10 + i);
+            render(290);
+        }
+        snap("spread");
+        CHECK(lit(0) && !lit(1));
+        for (int i = 0; i < 2; i++)
+        {
+            in.note(60, 1, 20 + i);
+            render(290);
+        }
+        snap("roll");
+        CHECK(lit(2));
         auto repeat = [&](int block)
         {
             p->reset(p);

@@ -20,6 +20,10 @@ enum Stage
     SustainLevel,
     ReleaseLevel
 };
+// 80 dB down. A voice at this level is over.
+constexpr float quiet = .0001f;
+// How often a voice's envelopes and LFOs are read. The filter runs in a straight line in between.
+constexpr int tick = 32;
 inline float dot(const float* x, const float* k)
 {
 #if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
@@ -69,6 +73,23 @@ float db(float d)
 {
     return std::exp2(.16609640474f * d);
 }
+// 2 to the x for what moves while a note sounds, to a float's precision and without a call. x is within +-60.
+float power2(float x)
+{
+    const int32_t whole = int32_t(x + 64.5f) - 64;
+    const float f = x - whole;
+    const float y =
+        1 + f * (.69314718f + f * (.24022651f + f * (.055504109f + f * (.0096181291f + f * (.0013333558f + f * .00015403530f)))));
+    const int32_t bits = (whole + 127) << 23;
+    float scale;
+    memcpy(&scale, &bits, sizeof(scale));
+    return y * scale;
+}
+float triangle(float turns)
+{
+    float x = turns - int32_t(turns);
+    return x < .25f ? 4 * x : x < .75f ? 2 - 4 * x : 4 * x - 4;
+}
 template <class E> bool matches(const Voice& v, const E& e)
 {
     return e.port_index <= 0 && (e.key < 0 || e.key == v.key) && (e.channel < 0 || e.channel == v.ch) &&
@@ -95,7 +116,7 @@ bool next(Voice& v)
         v.stage = SustainLevel;
         v.env = v.region->sustain;
         v.remain = INT32_MAX;
-        return v.env > 0;
+        return v.env >= quiet;
     case SustainLevel:
         v.remain = INT32_MAX;
         break;
@@ -107,50 +128,91 @@ bool next(Voice& v)
 } // namespace
 void Engine::reset()
 {
-    active = cursor = 0;
+    active = 0;
     serial = 0;
-    newFrame = true;
     playing = false;
+    position = 0;
     tailL = tailR = 0;
     level = levelTarget = db(param[Volume]);
+    levelSettle = 0;
     glide = float(1 - std::exp(-1 / (.003 * rate)));
-    std::fill_n(round, 128, 0);
+    tailMul = float(std::exp(-1 / (.0015 * rate)));
     std::fill_n(bend, 16, 0);
     std::fill_n(pressure, 16, 0);
+    std::fill_n(wheel, 16, 0);
+    std::fill_n(pedal, 16, false);
+    rewind();
+    adopt(bank);
+}
+// Back to the first step, the first round robin and the same draw of random layers.
+void Engine::rewind()
+{
+    cursor = 0;
+    dice = 0x9e3779b9u;
+    std::fill_n(round, 128, 0);
+    since = INT32_MAX;
+}
+void Engine::silence()
+{
+    while (active)
+        stop(active - 1);
+}
+void Engine::adopt(const Bank* next)
+{
+    silence();
+    bank = next;
+    chosen.fill(-1);
+    if (bank)
+        for (size_t i = 0; i < bank->switches.size(); i++)
+            chosen[i] = bank->switches[i].first;
 }
 void Engine::transport(const clap_event_transport_t* t)
 {
     if (!t)
         return;
     bool moving = t->flags & CLAP_TRANSPORT_IS_PLAYING;
-    if (moving && !playing)
-    {
-        cursor = 0;
-        newFrame = true;
-        std::fill_n(round, 128, 0);
-    }
+    // A host need not call a sleeping plug-in when the song stops. A song that is suddenly
+    // earlier was started again, or it went round a loop.
+    bool timed = t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+    if (moving && (!playing || (timed && t->song_pos_beats < position - CLAP_BEATTIME_FACTOR / 16)))
+        rewind();
+    if (moving && timed)
+        position = t->song_pos_beats;
     playing = moving;
 }
 void Engine::control(int i, float x)
 {
     if (i == Seq && param[i] != x)
+    {
         cursor = 0;
+        since = INT32_MAX;
+    }
     param[i] = x;
     if (i == Volume)
     {
         levelTarget = db(x);
+        levelSettle = level == levelTarget ? 0 : settling();
         if (!awake())
+        {
             level = levelTarget;
+            levelSettle = 0;
+        }
     }
     if (i == Tone || i == Pressure)
         for (int j = 0; j < active; j++)
             expression(voice[j]);
 }
 // A note always keeps full-rate position, even while bending between octaves.
-void Engine::tune(Voice& v, float semis)
+// The speed without what the envelopes and LFOs add.
+void Engine::bent(Voice& v, float semis)
+{
+    v.speed = (v.sample->rate / rate) * std::exp2((double(v.pitch) + 100 * semis) / 1200.);
+    tune(v);
+}
+void Engine::tune(Voice& v)
 {
     const auto& r = *v.region;
-    double speed = (v.sample->rate / rate) * std::exp2((double(v.pitch) + 100 * semis) / 1200.);
+    double speed = v.warp == 0 ? v.speed : v.speed * power2(v.warp * (1.f / 1200));
     speed = std::clamp(speed, 1. / 65536, 4096.);
     v.step = int64_t(speed * one + .5);
     int m = 0;
@@ -161,24 +223,134 @@ void Engine::tune(Voice& v, float semis)
         speed *= .5;
     }
     v.level = m;
-    v.band = std::clamp(int(std::ceil(16 * (speed - 1))), 0, bands - 1);
+    const double over = 16 * (speed - 1);
+    v.band = std::clamp(int(over) + (over > int(over)), 0, bands - 1);
     v.direct = speed == 1 && !(v.phase & ((one << m) - 1));
     v.end = (r.end + (1 << m) - 1) >> m;
     v.loopStart = r.loopStart >> m;
     v.loopEnd = (r.loopEnd + (1 << m) - 1) >> m;
 }
+void Engine::loudness(Voice& v)
+{
+    v.force = v.vol * (1 + .6f * (v.press * param[Pressure] * .01f)) * v.swell;
+    // A glide of 3 ms never quite arrives. After fifteen of them the rest is taken in one inaudible step.
+    v.settle = v.cut == v.cutTarget && v.runGain == v.force ? 0 : settling();
+}
+// Where an envelope stands, `at` samples into the note.
+float Engine::contour(const Voice& v, int i, float at) const
+{
+    enum
+    {
+        Wait,
+        Up,
+        Stay,
+        Down,
+        Rest,
+        Leave
+    };
+    const float* s = v.shape[i];
+    if (v.releasedAt >= 0)
+        return std::max(0.f, v.from[i] - (at - v.releasedAt) / s[Leave]);
+    at -= s[Wait];
+    if (at <= 0)
+        return 0;
+    if (at < s[Up])
+    {
+        float x = at / s[Up];
+        // A SoundFont's modulation rises fast and then flattens out.
+        return v.region->decibels ? std::max(0.f, 1 + .4166667f * std::log10(x)) : x;
+    }
+    at -= s[Up] + s[Stay];
+    return at <= 0 ? 1.f : std::max(s[Rest], 1 - at / s[Down]);
+}
+void Engine::modulate(Voice& v, bool first)
+{
+    const auto& r = *v.region;
+    const float at = float(first ? 0 : v.age + tick);
+    float pitch = 0, cents = v.fc, volume = 0;
+    for (int i = 0; i < 2; i++)
+        if (r.env[i].used())
+        {
+            float x = contour(v, i, at);
+            pitch += x * r.env[i].toPitch;
+            cents += x * r.env[i].toFilter;
+        }
+    for (const auto& lfo : r.lfo)
+        if (lfo.used())
+        {
+            float seconds = float(at / rate) - lfo.delay;
+            if (seconds <= 0)
+                continue;
+            float x = triangle(seconds * lfo.rate);
+            if (seconds < lfo.fade)
+                x *= seconds / lfo.fade;
+            pitch += x * lfo.toPitch;
+            cents += x * lfo.toFilter;
+            volume += x * lfo.toVolume;
+        }
+    if (wheel[v.ch] > 0)
+    {
+        const auto& vibrato = r.lfo[1];
+        float seconds = float(at / rate) - vibrato.delay;
+        if (seconds > 0)
+            pitch += 50 * wheel[v.ch] * triangle(seconds * (r.decibels ? vibrato.rate : 5.5f));
+    }
+    pitch = std::clamp(pitch, -24000.f, 24000.f);
+    if (pitch != v.warp)
+    {
+        v.warp = pitch;
+        tune(v);
+    }
+    if (volume != 0 || v.swell != 1)
+    {
+        v.swell = power2(.16609640474f * std::clamp(volume, -120.f, 60.f));
+        loudness(v);
+    }
+    if (!v.filter)
+        return;
+    // Half the angle keeps a low cutoff exact: 1 - cos w is 2 sin2(w / 2).
+    float hz = std::min(8.176f * power2(std::clamp(cents, 0.f, 15000.f) * (1.f / 1200)), float(.45 * rate));
+    float t = float(3.14159265358979 / rate) * hz, q = t * t;
+    float s = t * (1 - q * (1.f / 6 - q * (1.f / 120 - q * (1.f / 5040 - q * (1.f / 362880)))));
+    float c = 1 - q * (.5f - q * (1.f / 24 - q * (1.f / 720 - q * (1.f / 40320 - q * (1.f / 3628800)))));
+    float b0, a1, a2 = 0;
+    if (r.filter >= LowPass1)
+    {
+        float k = 1 / (c + s);
+        b0 = (r.filter == LowPass1 ? s : c) * k;
+        a1 = (s - c) * k;
+    }
+    else
+    {
+        // No peak at 0 dB: the flattest curve.
+        float alpha = s * c * v.region->filterWidth, k = 1 / (1 + alpha);
+        b0 = (r.filter == LowPass ? s * s : r.filter == HighPass ? c * c : alpha) * k;
+        a1 = 2 * (2 * s * s - 1) * k;
+        a2 = (1 - alpha) * k;
+    }
+    b0 *= r.filterGain;
+    if (first)
+    {
+        v.b0 = b0;
+        v.a1 = a1;
+        v.a2 = a2;
+        v.b0Step = v.a1Step = v.a2Step = 0;
+        return;
+    }
+    v.b0Step = (b0 - v.b0) * (1.f / tick);
+    v.a1Step = (a1 - v.a1) * (1.f / tick);
+    v.a2Step = (a2 - v.a2) * (1.f / tick);
+}
 void Engine::expression(Voice& v)
 {
     float f = v.press * param[Pressure] * .01f;
-    v.force = v.vol * (1 + .6f * f);
     float d = std::clamp(v.shade + param[Tone] * .01f + .55f * f, 0.f, 1.f);
     v.cutTarget = d == 1 ? 1 : 1 - std::exp(-float(6.2831853 / rate) * 180 * std::exp2(6.8f * d));
-    if (v.region->cutoff > 0)
-        v.cutTarget = std::min(v.cutTarget, 1 - std::exp(-float(6.2831853 / rate) * v.region->cutoff));
     float pan = std::clamp(v.pan + v.exprPan, -1.f, 1.f);
     bool stereo = !v.sample->levels[0].right.empty();
     v.left = v.amp * std::sqrt(stereo ? std::min(1.f, 1 - pan) : .5f - .5f * pan);
     v.right = v.amp * std::sqrt(stereo ? std::min(1.f, 1 + pan) : .5f + .5f * pan);
+    loudness(v);
 }
 void Engine::stop(int i)
 {
@@ -186,6 +358,94 @@ void Engine::stop(int i)
     tailR += voice[i].lastR;
     if (--active > i)
         voice[i] = voice[active];
+}
+// The key goes up, or the pedal under a key that already did.
+void Engine::release(int i)
+{
+    auto& v = voice[i];
+    v.held = false;
+    if (v.region->loop == Once || v.stage == ReleaseLevel)
+        return;
+    if (v.delay || v.env == 0)
+    {
+        stop(i);
+        return;
+    }
+    v.stage = ReleaseLevel;
+    v.remain = INT32_MAX;
+    if (v.moving)
+    {
+        for (int k = 0; k < 2; k++)
+            v.from[k] = v.region->env[k].used() ? contour(v, k, float(v.age)) : 0;
+        v.releasedAt = v.age;
+    }
+    if (v.region->loop == Sustain)
+        v.looping = false;
+}
+void Engine::midi(const clap_event_midi_t& e)
+{
+    if (e.port_index)
+        return;
+    const int16_t ch = e.data[0] & 15, a = e.data[1] & 127, b = e.data[2] & 127;
+    auto note = [&](int type, int key)
+    {
+        clap_event_note_t n{{sizeof(n), 0, CLAP_CORE_EVENT_SPACE_ID, uint16_t(type), 0}, -1, 0, ch, int16_t(key), b / 127.};
+        event(&n.header);
+    };
+    auto expression = [&](int what, int key, double value)
+    {
+        clap_event_note_expression_t x{
+            {sizeof(x), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_EXPRESSION, 0}, what, -1, 0, ch, int16_t(key), value};
+        event(&x.header);
+    };
+    auto lift = [&](bool all)
+    {
+        pedal[ch] = false;
+        for (int j = active - 1; j >= 0; j--)
+            if (voice[j].ch == ch && (all || voice[j].held))
+                release(j);
+    };
+    switch (e.data[0] >> 4)
+    {
+    case 8:
+        note(CLAP_EVENT_NOTE_OFF, a);
+        break;
+    case 9:
+        note(b ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF, a);
+        break;
+    case 10:
+        expression(CLAP_NOTE_EXPRESSION_PRESSURE, a, b / 127.);
+        break;
+    case 13:
+        expression(CLAP_NOTE_EXPRESSION_PRESSURE, -1, a / 127.);
+        break;
+    case 14:
+        expression(CLAP_NOTE_EXPRESSION_TUNING, -1, (a + 128 * b - 8192) / 4096.);
+        break;
+    case 11:
+        if (a == 1)
+        {
+            wheel[ch] = b / 127.f;
+            for (int j = 0; j < active; j++)
+                voice[j].moving |= b && voice[j].ch == ch;
+        }
+        else if (a == 64 && b >= 64)
+            pedal[ch] = true;
+        else if (a == 64)
+            lift(false);
+        else if (a == 120)
+            note(CLAP_EVENT_NOTE_CHOKE, -1);
+        else if (a == 121)
+        {
+            wheel[ch] = 0;
+            lift(false);
+            expression(CLAP_NOTE_EXPRESSION_PRESSURE, -1, 0);
+            expression(CLAP_NOTE_EXPRESSION_TUNING, -1, 0);
+        }
+        else if (a == 123)
+            lift(true);
+        break;
+    }
 }
 void Engine::note(const clap_event_note_t& e)
 {
@@ -196,21 +456,43 @@ void Engine::note(const clap_event_note_t& e)
     if (key < 0 || key > 127)
         return;
     int vel = std::clamp(int(std::clamp(e.velocity, 0., 1.) * 127 + .5), 1, 127);
-    if (newFrame)
+    bool switched = false;
+    for (size_t i = 0; i < bank->switches.size(); i++)
     {
+        const auto& set = bank->switches[i];
+        if (key >= set.lo && key <= set.hi && set.used[key])
+        {
+            chosen[i] = key;
+            switched = true;
+        }
+    }
+    if (switched && bank->keys[key].empty())
+        return;
+    // The same key again is always a new stroke, however fast the roll.
+    if (since >= int(.03 * rate) || struck[key])
+    {
+        since = 0;
+        struck.fill(false);
         int len = std::max(1, int(param[Length]));
         if (cursor >= len)
             cursor = 0;
-        stroke = param[Seq] ? (pattern >> (3 * cursor++)) & 7 : int(param[Brush]);
-        newFrame = false;
+        if (param[Seq])
+            stroke = (pattern >> (3 * cursor++)) & 7;
     }
+    struck[key] = true;
+    if (!param[Seq])
+        stroke = int(param[Brush]);
+    dice = dice * 1664525u + 1013904223u;
+    const float draw = float(dice >> 8) * (1.f / 16777216);
     unsigned cycle = round[key]++, strike = ++serial;
     float amount = param[Depth] * .01f;
     int layers = 0;
     for (auto ri : bank->keys[key])
     {
         const Region& r = bank->regions[ri];
-        if (vel < r.lv || vel > r.hv || (r.round > 1 && cycle % r.round != unsigned(r.position - 1)))
+        if (vel < r.lv || vel > r.hv || (r.round > 1 && cycle % r.round != unsigned(r.position - 1)) ||
+            draw < r.randLo || (draw >= r.randHi && r.randHi < 1) ||
+            (r.switches >= 0 && chosen[r.switches] != r.switchKey))
             continue;
         float fade = 1;
         if (r.fadeInHi > r.fadeInLo)
@@ -284,12 +566,13 @@ void Engine::note(const clap_event_note_t& e)
         v.phase = one * (v.reverse ? r.end - 1 - shift : r.offset + shift);
         if (shift || v.reverse)
             a = std::max(a, .001f);
-        tune(v, bend[v.ch]);
-        v.vol = 1;
+        bent(v, bend[v.ch]);
+        v.vol = v.swell = 1;
         v.press = pressure[v.ch];
         expression(v);
         v.runGain = v.force;
         v.cut = v.cutTarget;
+        v.settle = 0;
         auto frames = [&](float s, float track = 0.f)
         {
             if (track != 0)
@@ -301,9 +584,45 @@ void Engine::note(const clap_event_note_t& e)
         v.decay = frames(r.decay, r.decayTrack);
         v.remain = std::max(1, frames(a));
         v.attackInc = 1.f / v.remain;
-        v.decayMul = v.decay ? std::exp(-6.907755f / v.decay) : 0;
-        float release = std::max(.001f, r.release * param[Release] * .01f);
-        v.releaseMul = std::exp(-9.21034f / std::max(1, frames(release)));
+        v.floor = r.sustain;
+        if (r.decibels && v.decay)
+        {
+            v.decayMul = std::exp(-11.512925f / v.decay);
+            v.decay = int(v.decay * std::clamp(-.2f * std::log10(std::max(r.sustain, 1.e-5f)), 0.f, 1.f));
+            v.floor = 0;
+        }
+        else
+            v.decayMul = v.decay ? std::exp(-6.907755f / v.decay) : 0;
+        // Any shorter and the end of a note is a click.
+        float release = std::max(.008f, r.release * param[Release] * .01f);
+        v.releaseMul = std::exp((r.decibels ? -11.512925f : -9.21034f) / std::max(1, frames(release)));
+        v.releasedAt = -1;
+        for (int i = 0; i < 2; i++)
+            if (r.env[i].used())
+            {
+                const auto& e = r.env[i];
+                const float shape[] = {float(frames(e.delay)),
+                                       float(frames(e.attack)),
+                                       float(frames(e.hold, e.holdTrack)),
+                                       float(std::max(1, frames(e.decay, e.decayTrack))),
+                                       e.sustain,
+                                       float(std::max(1, frames(e.release)))};
+                std::copy_n(shape, 6, v.shape[i]);
+                v.moving = true;
+            }
+        for (const auto& lfo : r.lfo)
+            v.moving |= lfo.used();
+        v.moving |= wheel[v.ch] > 0;
+        v.filter = r.filter != Open;
+        if (v.filter)
+        {
+            static constexpr float mid[] = {0, 2, -2, 0, 1, -1}, last[] = {0, 1, 1, -1, 0, 0};
+            v.mid = mid[r.filter];
+            v.last = last[r.filter];
+            v.fc = r.cutoff + u * r.filterVelocity + (v.played - r.filterCenter) * r.filterKey;
+        }
+        if (v.filter || v.moving)
+            modulate(v, true);
         if (++layers >= polyphony)
             break;
     }
@@ -323,13 +642,13 @@ void Engine::event(const clap_event_header_t* h)
             return;
         }
         bool choke = h->type == CLAP_EVENT_NOTE_CHOKE;
-        if (e.note_id < 0 && e.key < 0 && e.channel < 0)
+        const bool everything = e.note_id < 0 && e.key < 0 && e.channel < 0;
+        if (everything)
         {
-            cursor = 0;
-            std::fill_n(round, 128, 0);
+            rewind();
             if (choke)
             {
-                reset();
+                silence();
                 return;
             }
         }
@@ -343,19 +662,15 @@ void Engine::event(const clap_event_header_t* h)
                 stop(j);
                 continue;
             }
-            if (v.region->loop == Once || v.stage == ReleaseLevel)
-                continue;
-            if (v.delay || v.env == 0)
-            {
-                stop(j);
-                continue;
-            }
-            v.stage = ReleaseLevel;
-            v.remain = INT32_MAX;
-            if (v.region->loop == Sustain)
-                v.looping = false;
+            // A pedal holds what the hands let go. The host's own stop is no hand.
+            if (pedal[v.ch] && !everything)
+                v.held = true;
+            else
+                release(j);
         }
     }
+    if (h->type == CLAP_EVENT_MIDI && h->size >= sizeof(clap_event_midi_t))
+        midi(*(const clap_event_midi_t*)h);
     if (h->type == CLAP_EVENT_NOTE_EXPRESSION && h->size >= sizeof(clap_event_note_expression_t))
     {
         const auto& e = *(const clap_event_note_expression_t*)h;
@@ -379,7 +694,7 @@ void Engine::event(const clap_event_header_t* h)
             switch (e.expression_id)
             {
             case CLAP_NOTE_EXPRESSION_TUNING:
-                tune(v, x);
+                bent(v, x);
                 continue;
             case CLAP_NOTE_EXPRESSION_PRESSURE:
                 v.press = std::clamp(x, 0.f, 1.f);
@@ -408,14 +723,15 @@ template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right
     const int64_t begin = one * z.offset;
     const int64_t period = one * (z.loopEnd - z.loopStart);
     const auto table = kernels[v.band];
-    const float sustain = z.sustain;
+    const float floor = v.floor;
+    const bool fades = z.sustain < quiet;
     int start = std::min(n, v.delay);
     v.delay -= start;
 #ifndef PALETTE_REFERENCE
     // Single-stage sustains away from the loop seam: four independent
     // channels per NEON vector on unity reads, contiguous 24-tap loads otherwise.
     // Stay bit-identical to the general path including the filter's history.
-    if (start == 0 && v.stage == SustainLevel && v.cut == 1 && v.cutTarget == 1 && v.runGain == v.force && !v.drive &&
+    if (start == 0 && v.stage == SustainLevel && v.cut == 1 && !v.settle && !v.drive && !v.filter &&
         !v.reverse && v.remain > n && v.life > n && n > 1 && n <= 64)
     {
         int first = int(v.phase >> (32 + v.level));
@@ -520,16 +836,42 @@ template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right
         if (v.stage == Rise)
             v.env += v.attackInc;
         else if (v.stage == Decay)
-            v.env = sustain + (v.env - sustain) * v.decayMul;
+            v.env = floor + (v.env - floor) * v.decayMul;
         else if (v.stage == ReleaseLevel)
             v.env *= v.releaseMul;
+        if (v.filter)
+        {
+            v.b0 += v.b0Step;
+            v.a1 += v.a1Step;
+            v.a2 += v.a2Step;
+            float in = v.b0 * a;
+            a = in + v.s1L;
+            v.s1L = v.mid * in - v.a1 * a + v.s2L;
+            v.s2L = v.last * in - v.a2 * a;
+            if constexpr (Stereo)
+            {
+                in = v.b0 * b;
+                b = in + v.s1R;
+                v.s1R = v.mid * in - v.a1 * b + v.s2R;
+                v.s2R = v.last * in - v.a2 * b;
+            }
+        }
         if (v.drive)
         {
             a = saturated(a * (1 + v.drive));
             if constexpr (Stereo)
                 b = saturated(b * (1 + v.drive));
         }
-        v.cut += (v.cutTarget - v.cut) * glide;
+        if (v.settle)
+        {
+            v.cut += (v.cutTarget - v.cut) * glide;
+            v.runGain += (v.force - v.runGain) * glide;
+            if (!--v.settle)
+            {
+                v.cut = v.cutTarget;
+                v.runGain = v.force;
+            }
+        }
         if (v.cut < .99999f)
         {
             a = v.lpL += v.cut * (a - v.lpL);
@@ -544,7 +886,6 @@ template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right
         }
         if constexpr (!Stereo)
             b = a;
-        v.runGain += (v.force - v.runGain) * glide;
         float amp = v.env * v.runGain;
         v.lastL = amp * v.left * a;
         v.lastR = amp * v.right * b;
@@ -556,7 +897,7 @@ template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right
             v.releaseMul = .982f;
             v.remain = INT32_MAX;
         }
-        if (v.stage == ReleaseLevel && v.env < .0001f)
+        if (v.env < quiet && (v.stage == ReleaseLevel || (fades && v.stage == Decay)))
             return false;
         if (!--v.remain && !next(v))
             return false;
@@ -593,16 +934,31 @@ void Engine::render(float* l, float* r, int n)
 {
     if (n <= 0)
         return;
-    newFrame = true;
+    since = since < INT32_MAX - n ? since + n : INT32_MAX;
     std::fill_n(l, n, 0);
     std::fill_n(r, n, 0);
     int live = 0;
     for (int i = 0; i < active; i++)
     {
         auto& v = voice[i];
-        bool stereo = !v.sample->levels.front().right.empty();
-        bool keep = stereo ? (v.direct ? mix<true, true>(v, l, r, n, glide) : mix<true, false>(v, l, r, n, glide))
-                           : (v.direct ? mix<false, true>(v, l, r, n, glide) : mix<false, false>(v, l, r, n, glide));
+        const bool stereo = !v.sample->levels.front().right.empty();
+        bool keep = true;
+        for (int at = 0, m; at < n && keep; at += m)
+        {
+            m = n - at;
+            if (v.moving)
+            {
+                // Counted from the note's start, so the size of the host's blocks makes no difference.
+                if (!(v.age % tick))
+                    modulate(v, false);
+                m = std::min(m, tick - v.age % tick);
+                v.age += m;
+            }
+            keep = stereo ? (v.direct ? mix<true, true>(v, l + at, r + at, m, glide)
+                                      : mix<true, false>(v, l + at, r + at, m, glide))
+                          : (v.direct ? mix<false, true>(v, l + at, r + at, m, glide)
+                                      : mix<false, false>(v, l + at, r + at, m, glide));
+        }
         if (keep)
         {
             if (i != live)
@@ -625,14 +981,19 @@ void Engine::render(float* l, float* r, int n)
 #endif
     for (int i = 0; i < n; i++)
     {
-        level += glide * (levelTarget - level);
+        if (levelSettle)
+        {
+            level += glide * (levelTarget - level);
+            if (!--levelSettle)
+                level = levelTarget;
+        }
         l[i] = std::clamp((l[i] + tailL) * level, -1.f, 1.f);
         r[i] = std::clamp((r[i] + tailR) * level, -1.f, 1.f);
-        tailL *= .86f;
-        tailR *= .86f;
-        if (std::abs(tailL) < 1.e-7f)
+        tailL *= tailMul;
+        tailR *= tailMul;
+        if (std::abs(tailL) < 1.e-5f)
             tailL = 0;
-        if (std::abs(tailR) < 1.e-7f)
+        if (std::abs(tailR) < 1.e-5f)
             tailR = 0;
     }
 }

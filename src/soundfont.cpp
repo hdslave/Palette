@@ -63,7 +63,7 @@ float seconds(int tc)
 }
 } // namespace
 
-void soundFont(Bank& b, File& file, int index)
+void soundFont(Bank& b, File& file, int index, int step, double rate)
 {
     std::map<string, Chunk> table;
     file.walk(file.riff("sfbk"),
@@ -76,7 +76,7 @@ void soundFont(Bank& b, File& file, int index)
                   if (type != "sdta" && type != "pdta")
                       return;
                   file.walk(list, [&](const string& name, Chunk x)
-                            { check(table.emplace(name, x).second, "Duplicate SF2 chunk"); });
+                            { table.emplace(name, x); });
               });
     auto read = [&](const char* name, unsigned width)
     {
@@ -88,7 +88,9 @@ void soundFont(Bank& b, File& file, int index)
     const Layer instruments{read("inst", 22), read("ibag", 4), read("igen", 4), 53};
     const Table sh = read("shdr", 46);
     Chunk hi = table["smpl"], low = table["sm24"];
-    check(hi.len && !(hi.len & 1) && (!low.len || low.len >= hi.len / 2), "Invalid SF2 samples");
+    check(hi.len > 1, "Invalid SF2 samples");
+    if (low.len < hi.len / 2)
+        low = {};
     check(presets.headers.size() <= 4097, "Over 4096 presets");
     for (unsigned i = 0; i + 1 < presets.headers.size(); i++)
     {
@@ -98,102 +100,192 @@ void soundFont(Bank& b, File& file, int index)
             name.pop_back();
         b.patches.push_back({name.empty() ? "Unnamed" : name, int(u16(p + 22)), int(u16(p + 20))});
     }
-    check(index >= 0 && size_t(index) < b.patches.size(), "Preset missing");
-    // Keep only PCM ranges referenced by this preset. Shared samples are read once.
-    std::map<std::pair<int, int>, int> decoded;
-    int budget = 32768;
-    presets.zones(
-        index,
-        [&](const Zone& p)
+    const int count = int(b.patches.size());
+    check(index >= 0 && index < count, "Preset missing");
+    auto program = [&]
+    {
+        // Keep only PCM ranges referenced by this preset. Shared samples are read once.
+        struct Cut
         {
-            instruments.zones(
-                p.get(41),
-                [&](const Zone& z)
+            int first, frames, rate;
+        };
+        vector<Cut> cuts;
+        std::map<std::tuple<int, int, int>, int> known;
+        const int plane = int(hi.len / 2);
+        int budget = 32768;
+        string why;
+        auto play = [&](const Zone& p, const Zone& z)
+        {
+            auto sum = [&](int op, int base = 0) { return z.get(op, base) + p.get(op); };
+            Region r;
+            auto intersect = [&](int op, int& a, int& b)
+            {
+                int x = p.get(op, 0x7f00), y = z.get(op, 0x7f00);
+                a = std::max(x & 255, y & 255);
+                b = std::min({x >> 8, y >> 8, 127});
+            };
+            intersect(43, r.lo, r.hi);
+            intersect(44, r.lv, r.hv);
+            if (r.lo > r.hi || r.lv > r.hv)
+                return;
+            unsigned sid = z.get(53);
+            need(sid + 1 < sh.size(), "Missing SF2 sample");
+            const uint8_t* h = sh[sid];
+            int type = u16(h + 44);
+            need(!(type & 0x8010), "ROM or compressed SF2");
+            auto point = [&](int k, int coarse)
+            { return int64_t(u32(h + 20 + k * 4)) + z.get(k) + int64_t(32768) * z.get(coarse); };
+            int64_t start = point(0, 4), end = std::min<int64_t>(point(1, 12), plane);
+            need(start >= 0 && end > start, "Invalid SF2 range");
+            // A loop may begin before the zone's own start, or end a little past the sample.
+            int64_t first = start, last = end;
+            int mode = z.get(54) & 3;
+            if (mode == 1 || mode == 3)
+            {
+                int64_t a = point(2, 45), d = std::min<int64_t>(point(3, 50), plane);
+                if (a >= 0 && d > a && d > start)
                 {
-                    auto sum = [&](int op, int base = 0) { return z.get(op, base) + p.get(op); };
-                    Region r;
-                    
-                    auto intersect = [&](int op, int& a, int& b)
+                    first = std::min(start, a);
+                    last = std::max(end, d);
+                    r.loopStart = int(a - first);
+                    r.loopEnd = int(d - first);
+                    r.loop = mode == 1 ? Continuous : Sustain;
+                }
+            }
+            r.offset = int(start - first);
+            r.end = int(last - first);
+            int rate = int(std::min<uint32_t>(u32(h + 36), 384000));
+            rate = rate ? std::max(rate, 400) : 44100;
+            auto entry = known.emplace(std::make_tuple(int(first), int(last), rate), int(cuts.size()));
+            r.sample = entry.first->second;
+            if (entry.second)
+            {
+                cuts.push_back({int(first), r.end, rate});
+                b.reservePCM(r.end, 1);
+            }
+            r.root = z.get(58, -1);
+            if (r.root < 0 || r.root > 127)
+                r.root = h[40] < 128 ? h[40] : 60;
+            r.fixed = std::min(z.get(46, -1), 127);
+            r.velocity = z.get(47, -1);
+            r.tune = std::clamp(sum(51), -120, 120) * 100 + std::clamp(sum(52), -99, 99) + int8_t(h[41]);
+            r.keytrack = std::clamp(sum(56, 100), 0, 1200);
+            // The hardware these banks are made for turns a zone down by 0.4 dB for each dB written in
+            // it. Banks are balanced by ear on that, so the written figure would be far too quiet.
+            r.gain = gain(-.04f * std::clamp(sum(48), 0, 1440));
+            r.pan = std::clamp(sum(17) / 500.f, -1.f, 1.f);
+            if (!z.has(17) && !p.has(17))
+                r.pan = type == 2 ? 1.f : type == 4 ? -1.f : 0.f;
+            r.group = r.offBy = z.get(57);
+            auto& env = r.env[0];
+            env.delay = seconds(sum(25, -12000));
+            env.attack = seconds(sum(26, -12000));
+            env.hold = seconds(sum(27, -12000));
+            env.decay = seconds(sum(28, -12000));
+            env.sustain = 1 - .001f * std::clamp(sum(29), 0, 1000);
+            env.release = seconds(sum(30, -12000));
+            env.holdTrack = std::clamp(sum(31), -1200, 1200);
+            env.decayTrack = std::clamp(sum(32), -1200, 1200);
+            env.toPitch = std::clamp(sum(7), -12000, 12000);
+            env.toFilter = std::clamp(sum(11), -12000, 12000);
+            for (int i = 0; i < 2; i++)
+            {
+                auto& lfo = r.lfo[i];
+                lfo.delay = seconds(sum(21 + 2 * i, -12000));
+                lfo.rate = 8.176f * std::exp2(std::clamp(sum(22 + 2 * i), -16000, 4500) / 1200.f);
+                lfo.toPitch = std::clamp(sum(5 + i), -12000, 12000);
+            }
+            r.lfo[0].toFilter = std::clamp(sum(10), -12000, 12000);
+            r.lfo[0].toVolume = .1f * std::clamp(sum(13), -960, 960);
+            r.cutoff = std::clamp(sum(8, 13500), 1500, 13500);
+            r.resonance = .1f * std::clamp(sum(9), 0, 960);
+            // Half of the peak is taken off the whole, so a resonant sound is not a louder one.
+            r.filterGain = gain(-.5f * r.resonance);
+            if (r.cutoff < 13500 || r.resonance > 0 || env.toFilter < 0 || r.lfo[0].toFilter != 0)
+                r.filter = LowPass;
+            r.decibels = true;
+            r.delay = seconds(sum(33, -12000));
+            r.attack = seconds(sum(34, -12000));
+            r.hold = seconds(sum(35, -12000));
+            r.decay = seconds(sum(36, -12000));
+            r.sustain = gain(-.1f * std::clamp(sum(37), 0, 1440));
+            r.release = seconds(sum(38, -12000));
+            r.holdTrack = std::clamp(sum(39), -1200, 1200);
+            r.decayTrack = std::clamp(sum(40), -1200, 1200);
+            check(b.regions.size() < 4096, "Over 4096 regions");
+            b.regions.push_back(r);
+        };
+        auto attempt = [&](auto&& part)
+        {
+            try
+            {
+                part();
+            }
+            catch (const Skip& e)
+            {
+                if (!b.lost++)
+                    why = e.what();
+            }
+        };
+        presets.zones(
+            index,
+            [&](const Zone& p)
+            {
+                attempt(
+                    [&]
                     {
-                        int x = p.get(op, 0x7f00), y = z.get(op, 0x7f00);
-                        a = std::max(x & 255, y & 255);
-                        b = std::min(x >> 8, y >> 8);
-                    };
-                    intersect(43, r.lo, r.hi);
-                    intersect(44, r.lv, r.hv);
-                    if (r.lo > r.hi || r.lv > r.hv)
-                        return;
-                    unsigned sid = z.get(53);
-                    check(sid + 1 < sh.size());
-                    const uint8_t* h = sh[sid];
-                    int type = u16(h + 44);
-                    check(type == 1 || type == 2 || type == 4 || type == 8, "ROM or compressed SF2");
-                    auto point = [&](int k, int coarse)
-                    { return int64_t(u32(h + 20 + k * 4)) + z.get(k) + int64_t(32768) * z.get(coarse); };
-                    int64_t first = point(0, 4), end = point(1, 12);
-                    check(first >= 0 && end > first && end <= hi.len / 2, "Invalid SF2 range");
-                    int n = int(end - first), rate = int(u32(h + 36));
-                    check(rate >= 400 && rate <= 384000, "Invalid sample rate");
-                    auto entry = decoded.emplace(std::make_pair(int(first), int(end)), int(b.samples.size()));
-                    r.sample = entry.first->second;
-                    if (entry.second)
-                    {
-                        b.reservePCM(n, 1);
-                        Sample s;
-                        s.rate = rate;
-                        Level l;
-                        l.left.resize(n);
-                        Bytes words(16384), extra(8192);
-                        for (int i = 0; i < n; i += 8192)
-                        {
-                            int m = std::min(8192, n - i);
-                            file.read(hi.pos + 2 * (first + i), words.data(), 2 * m);
-                            if (low.len)
-                                file.read(low.pos + first + i, extra.data(), m);
-                            for (int j = 0; j < m; j++)
-                                l.left[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
-                        }
-                        s.levels.push_back(std::move(l));
-                        b.samples.push_back(std::move(s));
-                    }
-                    check(b.samples[r.sample].rate == rate, "Conflicting SF2 rates");
-                    r.root = z.get(58, -1);
-                    if (r.root < 0 || r.root > 127)
-                        r.root = h[40] < 128 ? h[40] : 60;
-                    r.fixed = z.get(46, -1);
-                    r.velocity = z.get(47, -1);
-                    r.tune = std::clamp(sum(51), -120, 120) * 100 + std::clamp(sum(52), -99, 99) + int8_t(h[41]);
-                    r.keytrack = std::clamp(sum(56, 100), 0, 1200);
-                    r.gain = gain(-.1f * std::clamp(sum(48), 0, 1440));
-                    r.pan = std::clamp(sum(17) / 500.f, -1.f, 1.f);
-                    if (!z.has(17) && !p.has(17))
-                        r.pan = type == 2 ? 1.f : type == 4 ? -1.f : 0.f;
-                    r.group = r.offBy = z.get(57);
-                    int mode = z.get(54) & 3;
-                    if (mode == 1 || mode == 3)
-                    {
-                        int64_t a = point(2, 45) - first, d = point(3, 50) - first;
-                        check(a >= 0 && d > a && d <= n, "Bad SF2 loop");
-                        r.loopStart = int(a);
-                        r.loopEnd = int(d);
-                        r.loop = mode == 1 ? Continuous : Sustain;
-                    }
-                    int fc = std::clamp(sum(8, 13500), 1500, 13500);
-                    if (fc < 13500)
-                        r.cutoff = 8.176f * std::exp2(fc / 1200.f);
-                    r.delay = seconds(sum(33, -12000));
-                    r.attack = seconds(sum(34, -12000));
-                    r.hold = seconds(sum(35, -12000));
-                    r.decay = seconds(sum(36, -12000));
-                    r.sustain = gain(-.1f * std::clamp(sum(37), 0, 1440));
-                    r.release = seconds(sum(38, -12000));
-                    r.holdTrack = std::clamp(sum(39), -1200, 1200);
-                    r.decayTrack = std::clamp(sum(40), -1200, 1200);
-                    check(b.regions.size() < 4096, "Over 4096 regions");
-                    b.regions.push_back(r);
-                },
-                budget);
-        },
-        budget);
+                        unsigned instrument = p.get(41);
+                        need(instrument + 1 < instruments.headers.size(), "Missing SF2 instrument");
+                        instruments.zones(instrument, [&](const Zone& z) { attempt([&] { play(p, z); }); }, budget);
+                    });
+            },
+            budget);
+        check(!b.regions.empty() || why.empty(), why.c_str());
+        Bytes words(16384), extra(8192);
+        for (const auto& cut : cuts)
+        {
+            Sample s;
+            s.rate = cut.rate;
+            Level l;
+            l.left.resize(cut.frames);
+            for (int i = 0; i < cut.frames; i += 8192)
+            {
+                int m = std::min(8192, cut.frames - i);
+                file.read(hi.pos + 2 * (cut.first + i), words.data(), 2 * m);
+                if (low.len)
+                    file.read(low.pos + cut.first + i, extra.data(), m);
+                for (int j = 0; j < m; j++)
+                    l.left[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+            }
+            s.levels.push_back(std::move(l));
+            b.samples.push_back(std::move(s));
+        }
+    };
+    string problem;
+    size_t spent = 0;
+    for (int tries = 1;; tries++)
+    {
+        try
+        {
+            program();
+            b.prepare(rate);
+            b.selected = index;
+            return;
+        }
+        catch (const std::runtime_error& e)
+        {
+            if (problem.empty())
+                problem = e.what();
+        }
+        spent += b.samples.empty() ? 0 : b.bytes;
+        check(step && tries < std::min(count, 64) && spent < maxPCM, problem.c_str());
+        b.samples.clear();
+        b.regions.clear();
+        for (auto& key : b.keys)
+            key.clear();
+        b.bytes = 0;
+        b.lost = 0;
+        index = (index + step + count) % count;
+    }
 }
 } // namespace palette

@@ -17,6 +17,21 @@ inline void check(bool ok, const char* why = "Damaged file")
     if (!ok)
         throw std::runtime_error(why);
 }
+// One zone, region or sample that cannot play. The rest of the instrument still loads.
+struct Skip : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+// The instrument as a whole is too big. No part of it is worth leaving out.
+struct Full : std::runtime_error
+{
+    Full() : runtime_error("Over 48 MB decoded") {}
+};
+inline void need(bool ok, const char* why)
+{
+    if (!ok)
+        throw Skip(why);
+}
 inline unsigned u16(const uint8_t* p)
 {
     return p[0] | (unsigned(p[1]) << 8);
@@ -66,17 +81,18 @@ struct File
     }
     template <class F> void walk(Chunk list, F visit)
     {
+        // Recorders that stream leave the last length open, and some editors leave a few
+        // bytes behind the last chunk. The bytes that are there are what counts.
         uint32_t at = list.pos, end = at + list.len;
-        while (at < end)
+        while (at < end && end - at >= 8)
         {
-            check(end - at >= 8 && ++chunks <= 16384);
+            check(++chunks <= 16384);
             uint8_t h[8];
             read(at, h, 8);
             at += 8;
-            uint32_t n = u32(h + 4);
-            check(n <= end - at);
+            uint32_t n = std::min(u32(h + 4), end - at);
             visit(string((char*)h, 4), Chunk{at, n});
-            at += n + (n & 1);
+            at += std::min(n + (n & 1), end - at);
         }
     }
     Chunk form(Chunk c, string& id)
@@ -91,12 +107,12 @@ struct File
     {
         uint8_t h[12];
         read(0, h, 12);
-        check(!memcmp(h, "RIFF", 4) && !memcmp(h + 8, id, 4) && u32(h + 4) >= 4 && u32(h + 4) <= length - 8,
-              "Not an SF2 or WAV file");
-        return {12, u32(h + 4) - 4};
+        check(!memcmp(h, "RIFF", 4) && !memcmp(h + 8, id, 4), "Not an SF2 or WAV file");
+        uint32_t n = u32(h + 4);
+        return {12, (n < 4 || n > length - 8 ? length - 8 : n) - 4};
     }
 };
-void soundFont(Bank&, File&, int);
+void soundFont(Bank&, File&, int index, int step, double rate);
 void sfz(Bank&, File&, const string&);
 void builtIn(Bank&, int);
 } // namespace palette

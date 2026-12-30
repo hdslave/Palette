@@ -42,6 +42,36 @@ wave("Float.wav",tone(440),bits=32,rate=48000)
 (dir/'Loop.sfz').write_text('<region> sample=Tiny.wav loop_mode=loop_continuous loop_start=6 loop_end=2')
 (dir/'Escape.sfz').write_text('<region> sample=../../outside.wav')
 (dir/'Bad.sfz').write_text('<region> sample=Tiny.wav ampeg_release=nan')
+# What real libraries hold beside the notes: none of it may cost the region that plays.
+(dir/'Plain.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409')
+(dir/'Mixed.sfz').write_text("""/* a kit
+ with a header */
+#define $KEY 60
+#define $KEYS 61 // two words, then a comment
+<control> note_offset=0 set_cc20=5
+<global> loop_mode=loop_continuous loop_start=0 loop_end=4409 pitch_keycenter=$KEY
+<region> sample=Pure.wav hicc64=63 locc20=5 $$ stray
+<region> sample=Pure.wav locc64=64
+<region> sample=Pure.wav trigger=release
+<region> sample=Pure.wav key=-1 on_locc64=126 on_hicc64=127
+<region> sample=Pure.wav end=-1
+<region> sample=*silence key=$KEYS
+<region> sample=missing.wav
+<region> sample=Pure.wav key=$KEYS volume=99 ampeg_release=long loop_start=9000 loop_end=9100
+""")
+(dir/'Switch.sfz').write_text("""<global> sw_lokey=24 sw_hikey=25 sw_default=25 lokey=40
+<region> sample=Pure.wav sw_last=24
+<region> sample=Pure.wav sw_last=25 transpose=12
+""")
+(dir/'Chance.sfz').write_text('<region> sample=Pure.wav hirand=0.5\n<region> sample=Pure.wav lorand=0.5 transpose=12')
+(dir/'Shift.sfz').write_text('<control> octave_offset=1\n<region> sample=Pure.wav key=C4')
+(dir/'Mac.sfz').write_bytes(b'// B\xf6sendorfer\r<region>\rsample=Pure.wav loop_mode=loop_continuous\rloop_start=0 loop_end=4409')
+(dir/'Dull.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=110')
+(dir/'Sweep.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=110 '
+    'resonance=3 fileg_depth=6000 fileg_decay=0.5 fileg_sustain=0 fileg_release=0.2 pitchlfo_freq=5 pitchlfo_depth=100 amplfo_freq=3 amplfo_depth=3')
+streamed=bytearray((dir/'Pure.wav').read_bytes());streamed[4:8]=b'\xff'*4
+(dir/'Streamed.wav').write_bytes(streamed+b'\0\0\0')
+(dir/'Streamed.sfz').write_text('<region> sample=Streamed.wav loop_mode=loop_continuous loop_start=0 loop_end=4409')
 (dir/'Cycle.sfz').write_text('#include "Cycle.sfz"')
 (dir/'Short.sf2').write_bytes(b'RIFF\x78\x42\x43\x45sfbk')
 # Two presets share an instrument with two velocity zones. Global zones at
@@ -72,6 +102,11 @@ def bank(p,s=sd):
 (dir/'Sixteen.sf2').write_bytes(bank(pd,sd[:sd.index(b'sm24')]))
 (dir/'Broken.sf2').write_bytes(bank(pd.replace(bag(0,1,2,5),bag(0,999,2,5))))
 (dir/'Range.sf2').write_bytes(bank(pd.replace(sample('Soft',0),sample('Soft',10000))))
+# One program that decays for two seconds of a hundred decibels, down to 20 dB below its start, then lets go as fast.
+fade=gen(33,-32768)+gen(34,-32768)+gen(35,-32768)+gen(36,1200)+gen(37,200)+gen(38,1200)+gen(48,100)+gen(54,1)+gen(53,0)
+pf=chunk('phdr',header('Fade',0,0)+header('EOP',0,1))+chunk('pbag',bag(0,1))+chunk('pmod',bytes(10))+chunk('pgen',gen(41,0)+gen(0,0))
+pf+=chunk('inst',pack('<20sH20sH',b'Fade',0,b'EOI',1))+chunk('ibag',bag(0,9))+chunk('imod',bytes(10))+chunk('igen',fade+gen(0,0))
+(dir/'Fade.sf2').write_bytes(bank(pf+chunk('shdr',sample('Soft',0)+bytes(46))))
 import shutil,subprocess
 if shutil.which('flac'):
     subprocess.run(['flac','--silent','--force','--no-padding','--no-seektable','--force-raw-format',

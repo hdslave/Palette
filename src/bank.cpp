@@ -39,7 +39,8 @@ bool validPath(const string& path)
 }
 void Bank::reservePCM(int frames, int channels)
 {
-    check(frames > 0 && size_t(frames) <= (maxPCM - bytes) / sizeof(float) / channels, "Over 48 MB decoded");
+    if (frames <= 0 || size_t(frames) > (maxPCM - bytes) / sizeof(float) / channels)
+        throw Full();
     bytes += size_t(frames) * channels * sizeof(float);
 }
 // A half-band stage before the final polyphase interpolator. Only prepare octaves
@@ -106,6 +107,7 @@ void Bank::prepare(double rate)
                     r.seam[2 * taps + j] = pcm.right[src];
             }
         }
+        r.filterWidth = 1.4142136f * gain(-r.resonance);
         check(r.lo >= 0 && r.hi <= 127 && r.hi >= r.lo && r.lv >= 0 && r.hv <= 127 && r.hv >= r.lv, "Invalid mapping");
         for (int k = r.lo; k <= r.hi; k++)
         {
@@ -115,7 +117,12 @@ void Bank::prepare(double rate)
         if (r.loop < Sustain || r.loopStart || r.loopEnd != n)
             cyclic[r.sample] = false;
         int top = r.fixed >= 0 ? r.fixed : (r.keytrack >= 0 ? r.hi : r.lo);
-        double ratio = s.rate / rate * std::exp2(((top - r.root) * r.keytrack + r.tune + 300) / 1200.);
+        float up = 300;
+        for (const auto& env : r.env)
+            up += std::max(0.f, env.toPitch);
+        for (const auto& lfo : r.lfo)
+            up += std::abs(lfo.toPitch);
+        double ratio = s.rate / rate * std::exp2(((top - r.root) * r.keytrack + r.tune + up) / 1200.);
         speeds[r.sample] = std::max(speeds[r.sample], ratio);
     }
     for (size_t i = 0; i < samples.size(); i++)
@@ -144,7 +151,7 @@ void Bank::prepare(double rate)
         }
     }
 }
-std::unique_ptr<Bank> load(const string& path, int index, double rate)
+std::unique_ptr<Bank> load(const string& path, int index, double rate, int step)
 {
     auto b = std::make_unique<Bank>();
     if (path.empty())
@@ -154,8 +161,11 @@ std::unique_ptr<Bank> load(const string& path, int index, double rate)
         check(validPath(path), "Invalid path");
         File f(path);
         if (ext(path) == "sf2")
-            soundFont(*b, f, index);
-        else if (ext(path) == "sfz")
+        {
+            soundFont(*b, f, index, step, rate);
+            return b;
+        }
+        if (ext(path) == "sfz")
         {
             check(index == 0);
             sfz(*b, f, path);
