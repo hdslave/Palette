@@ -4,7 +4,9 @@ A stereo CLAP instrument for DriftOS on the TORAIZ SP-16. Open an SF2 program, a
 
 ![Palette sound gallery](docs/studio.png)
 
-[Read the field guide](docs/README.md) for controls, installation, supported mappings and memory limits. This is a development build. Validate on hardware before relying on it in performance.
+[Read the field guide](docs/README.md) for controls, installation, supported mappings and memory limits.
+
+Tested on a Mac and under ARM emulation. Physical SP-16 testing is still pending, so try it at home before you play it live.
 
 ## Build
 
@@ -28,4 +30,14 @@ The audio callback uses fixed voice storage, per-key zone lists, 32.32 sample po
 
 The reference build disables the sustained-span, repeated-value, sample-prefix, loop-window and settled-output shortcuts. The same resampler runs in both builds. The controls are one window over the full-width painting, and the screen redraws a small strip of it for the playhead. The embedded artwork is supplied ready for building. See [art provenance](art/README.md). Regenerating the packed artwork with tools/prepare-art.sh requires macOS, CoreText and a Python with NumPy and Pillow (set PYTHON to choose one).
 
-Format references include the [SoundFont 2.04 specification](https://www.synthfont.com/sfspec24.pdf) and the SFZ definitions for [loop mode](https://sfzformat.com/opcodes/loopmode/) and [loop end](https://sfzformat.com/opcodes/loopend/). See [the project license](docs/LICENSE.txt) and the separate notices in docs for CLAP, sp16plugins, the SDK and dr_flac.
+Format references include the [SoundFont 2.04 specification](https://www.synthfont.com/sfspec24.pdf) and the SFZ definitions for [loop mode](https://sfzformat.com/opcodes/loopmode/) and [loop end](https://sfzformat.com/opcodes/loopend/).
+
+## Donate
+
+If Palette is useful to you, you can support its development at <https://ko-fi.com/hdslave>.
+
+## hdslave plug-in license
+
+Palette's own code, sounds and artwork use the [hdslave Plug-in License](docs/LICENSE.txt). The parts by others keep their notices in `docs/`: [CLAP](docs/MIT-CLAP.txt), [sp16plugins](docs/MIT-sp16plugins.txt), the [SP-16 screen headers](docs/MIT-freesp16-sdk.txt) and [dr_flac](docs/MIT-0-dr-flac.txt).
+
+"TORAIZ" and "SP-16" are names of their owners' products. Palette is an independent project.
