@@ -251,6 +251,23 @@ struct Parser
             root = base.substr(0, i + 9);
         reading.push_back(fullPath(path));
     }
+    // `path` without the folders that it goes into and out of again: "Keys/Old/../A4.wav" is "Keys/A4.wav", also
+    // when there is no Old.
+    static string direct(const string& path)
+    {
+        string out;
+        for (size_t at = 0; at < path.size();)
+        {
+            const size_t next = std::min(path.find('/', at), path.size());
+            const string part = path.substr(at, next - at);
+            if (part == "..")
+                out.erase(std::min(out.rfind('/'), out.size()));
+            else if (!part.empty() && part != ".")
+                out += '/' + part;
+            at = next + 1;
+        }
+        return out;
+    }
     // Where a file that this one names is. Kits get moved, and some name their samples by a folder on the
     // computer they were made on. So a file that is not there is looked for by the last parts of its path,
     // as many as possible, in this folder and then in the ones around it. A bare name only counts here.
@@ -276,7 +293,8 @@ struct Parser
         for (auto& text : names)
         {
             std::replace(text.begin(), text.end(), '\\', '/');
-            if (!text.empty() && text[0] != '/' && text.find(':') == string::npos && found(base + text))
+            if (!text.empty() && text[0] != '/' && text.find(':') == string::npos &&
+                (found(base + text) || (text.find("../") != string::npos && found(direct(base + text)))))
                 return path;
         }
         for (const auto& text : names)

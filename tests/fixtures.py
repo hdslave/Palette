@@ -103,6 +103,11 @@ for wrong in ('Kit/Piano/A4.wav','Kit/Keys/Kick1.wav'):(dir/wrong).write_bytes((
 (dir/'Kit/Keys/Sub/Kick/1.wav').write_bytes((dir/'Pure.wav').read_bytes())
 (dir/'Kit/Keys/Stroke.sfz').write_text('<control> default_path=Sub/Kick\n<region> sample=1.wav'+once)
 (dir/'Kit/Keys/Self.sfz').write_text('#include "Data/Self.sfz"\n<region> sample=../Shots/Piano/A4.wav'+once)
+# A path can go through a folder that did not come along. It still leads to its file, and not to one of the same name.
+(dir/'Kit/Gone').mkdir(exist_ok=True);(dir/'Kit/Gone/A4.wav').write_bytes((dir/'Tiny.wav').read_bytes())
+for right in ('Kit/A5.wav','Kit/Keys/A4.wav'):(dir/right).write_bytes((dir/'Pure.wav').read_bytes())
+(dir/'Kit/Keys/Above.sfz').write_text('<control> default_path=Gone/\n<region> sample=../../A5.wav'+once)
+(dir/'Kit/Keys/Beside.sfz').write_text('<region> sample=Gone\\..\\.\\A4.wav'+once)
 # A loop that does not meet its own start, as it is and with a crossfade over the seam. Then one so short that all
 # of it is a crossfade.
 wave('Far.wav',tone(440,44100),bits=16)
