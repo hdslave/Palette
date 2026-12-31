@@ -10,7 +10,7 @@ namespace palette
 {
 using std::string;
 using std::vector;
-constexpr int taps = 24, phases = 1024, bands = 17;
+constexpr int taps = 24, phases = 32, bands = 17;
 constexpr size_t maxPCM = 48 * 1024 * 1024, maxRegions = 4096;
 enum Loop
 {
@@ -21,10 +21,17 @@ enum Loop
 };
 struct Level
 {
+    // Silence before and after the frames, so that a window near either end is a read like any other.
+    static constexpr int pad = 16;
     vector<float> left, right;
-    // A zero-padded prefix for interpolated reads straddling the first frame.
-    static constexpr int prefixFrames = taps + 11;
-    vector<float> prefix;
+    int frames() const { return int(left.size()) - 2 * pad; }
+    void resize(int frames, bool stereo)
+    {
+        left.resize(frames + 2 * pad);
+        right.resize(stereo ? frames + 2 * pad : 0);
+    }
+    float* data(int channel = 0) { return (channel ? right : left).data() + pad; }
+    const float* data(int channel = 0) const { return (channel ? right : left).data() + pad; }
 };
 struct Sample
 {
@@ -32,6 +39,17 @@ struct Sample
     // The note a WAV says it was recorded at, or -1, and the cents to correct it by.
     int root = -1;
     float fine = 0;
+    vector<Level> levels;
+};
+// The way round a loop as one unbroken piece of sound, with everything a window or an octave filter can
+// reach on either side. Its frames are counted as the sample's own, on past the loop's end.
+struct Lap
+{
+    int sample = 0, start = 0, end = 0;
+    // A voice that gets to `enter` reads here, and at `leave` it goes back this many frames. A short loop
+    // is laid out several times over and the voice stays with it. A long one only has its seam here.
+    int base = 0, enter = 0, leave = 0, back = 0;
+    bool whole = false;
     vector<Level> levels;
 };
 // Moves pitch and filter over a note: straight lines, in seconds, from 0 up to 1 and on to the sustain level.
@@ -96,8 +114,7 @@ struct Region : Tones
     // Plays when the note's draw lands in here, and when its key switch is the one pressed last.
     float randLo = 0, randHi = 1;
     int switches = -1, switchKey = -1;
-    // One 48-frame wrap window per channel at the original sample rate.
-    vector<float> seam;
+    int lap = -1;
 };
 struct Study
 {
@@ -119,6 +136,7 @@ struct Bank
 {
     vector<Sample> samples;
     vector<Region> regions;
+    vector<Lap> laps;
     std::array<vector<unsigned short>, 128> keys;
     vector<Patch> patches;
     vector<Switches> switches;
@@ -129,6 +147,8 @@ struct Bank
     size_t bytes = 0;
     void reservePCM(int frames, int channels);
     void prepare(double rate);
+    void octaves(vector<Level>& levels, size_t count);
+    void lay(Lap& lap);
     void takeTurns();
 };
 struct File;

@@ -8,7 +8,7 @@
 #endif
 namespace palette
 {
-extern const float kernels[bands][phases][taps];
+extern const float kernels[bands][phases + 1][taps];
 namespace
 {
 constexpr int64_t one = int64_t(1) << 32;
@@ -18,96 +18,133 @@ enum Stage
     Hold,
     Decay,
     SustainLevel,
-    ReleaseLevel
+    ReleaseLevel,
+    Fade
 };
 // 80 dB down. A voice at this level is over.
 constexpr float quiet = .0001f;
 // How often a voice's envelopes and LFOs are read. The filter runs in a straight line in between.
 constexpr int tick = 32;
-inline float dot(const float* x, const float* k)
+// Between two frames of a sample: the window around the place against the kernel's rows on either side of
+// it, and a straight line from the one sum to the other. The place is a frame and 32 bits of the way to
+// the next: five of them choose the row, the rest say how far it is to the row after.
+static_assert(phases == 32, "five bits of the place choose the row");
+inline float read(const float* x, int64_t place, const float (*table)[taps])
 {
-#if defined(__arm__) && defined(__ARM_NEON) && !defined(PALETTE_SCALAR) && !defined(PALETTE_REFERENCE)
-    // The sums of the version below, in its order. GCC works out an address for every load there and
-    // sends the result through a core register.
-    float y;
-    const float *from = x, *by = k;
-    asm("vld1.32 {d16-d19}, [%[x]]!\n\t"
-        "vld1.32 {d20-d23}, [%[k]]!\n\t"
-        "vmul.f32 q8, q8, q10\n\t"
-        "vmul.f32 q9, q9, q11\n\t"
-        "vld1.32 {d20-d23}, [%[x]]!\n\t"
-        "vld1.32 {d24-d27}, [%[k]]!\n\t"
-        "vmla.f32 q8, q10, q12\n\t"
-        "vmla.f32 q9, q11, q13\n\t"
-        "vld1.32 {d20-d23}, [%[x]]\n\t"
-        "vld1.32 {d24-d27}, [%[k]]\n\t"
-        "vmla.f32 q8, q10, q12\n\t"
-        "vmla.f32 q9, q11, q13\n\t"
-        "vadd.f32 q8, q8, q9\n\t"
-        "vadd.f32 d16, d16, d17\n\t"
-        "vpadd.f32 d14, d16, d16\n\t"
-        "vmov.f32 %[y], s28"
-        : [y] "=t"(y), [x] "+&r"(from), [k] "+&r"(by)
-        : "m"(*(const float(*)[taps])x), "m"(*(const float(*)[taps])k)
-        : "d14", "q8", "q9", "q10", "q11", "q12", "q13");
-    return y;
-#elif defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
-    float32x4_t a = vmulq_f32(vld1q_f32(x), vld1q_f32(k));
-    float32x4_t b = vmulq_f32(vld1q_f32(x + 4), vld1q_f32(k + 4));
+    x += int(place >> 32) - (taps / 2 - 1);
+    const float *k = table[uint32_t(place) >> 27], *j = k + taps;
+    const float way = float(uint32_t(place) << 5) * (1.f / 4294967296.f);
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    float32x4_t x0 = vld1q_f32(x), x1 = vld1q_f32(x + 4);
+    float32x4_t a0 = vmulq_f32(x0, vld1q_f32(k)), a1 = vmulq_f32(x1, vld1q_f32(k + 4));
+    float32x4_t b0 = vmulq_f32(x0, vld1q_f32(j)), b1 = vmulq_f32(x1, vld1q_f32(j + 4));
     for (int i = 8; i < taps; i += 8)
     {
-        a = vmlaq_f32(a, vld1q_f32(x + i), vld1q_f32(k + i));
-        b = vmlaq_f32(b, vld1q_f32(x + i + 4), vld1q_f32(k + i + 4));
+        x0 = vld1q_f32(x + i);
+        x1 = vld1q_f32(x + i + 4);
+        a0 = vmlaq_f32(a0, x0, vld1q_f32(k + i));
+        a1 = vmlaq_f32(a1, x1, vld1q_f32(k + i + 4));
+        b0 = vmlaq_f32(b0, x0, vld1q_f32(j + i));
+        b1 = vmlaq_f32(b1, x1, vld1q_f32(j + i + 4));
     }
-    a = vaddq_f32(a, b);
-    auto pair = vadd_f32(vget_low_f32(a), vget_high_f32(a));
-    return vget_lane_f32(vpadd_f32(pair, pair), 0);
+    a0 = vaddq_f32(a0, a1);
+    b0 = vaddq_f32(b0, b1);
+    const auto pairs = vpadd_f32(vpadd_f32(vget_low_f32(a0), vget_high_f32(a0)), vpadd_f32(vget_low_f32(b0), vget_high_f32(b0)));
+    const float a = vget_lane_f32(pairs, 0), b = vget_lane_f32(pairs, 1);
 #else
-    float a[8] = {};
-    for (int i = 0; i < taps; i++)
-        a[i % 8] += x[i] * k[i];
-    for (int j = 4; j; j /= 2)
-        for (int i = 0; i < j; i++)
-            a[i] += a[i + j];
-    return a[0];
+    float sum[2];
+    for (int row = 0; row < 2; row++)
+    {
+        float y[8] = {};
+        for (int i = 0; i < taps; i++)
+            y[i % 8] += x[i] * k[row * taps + i];
+        sum[row] = ((y[0] + y[4]) + (y[1] + y[5])) + ((y[2] + y[6]) + (y[3] + y[7]));
+    }
+    const float a = sum[0], b = sum[1];
 #endif
-}
-// Where a phase falls in a level of the sample. A 64-bit shift by a variable takes twice as long here.
-struct Spot
-{
-    int frame;
-    uint32_t between;
-};
-inline Spot spot(int64_t phase, int level)
-{
-    const uint32_t high = uint32_t(uint64_t(phase) >> 32), low = uint32_t(phase);
-    return {int(high >> level), low >> level | high << 1 << (31 - level)};
+    return a + (b - a) * way;
 }
 using Voice = Engine::Voice;
-// Fast contiguous reads except for a small strip either side of a seam. Keep
-// the attack before the first wrap and read the tail on a sustain-loop exit.
-float edge(const Voice& v, const float* x, const float* k, int from)
+// Chooses the frames that the voice reads next, and the phase where they end.
+void aim(Voice& v)
 {
-    float temp[taps];
-    int n = v.loopEnd - v.loopStart;
-    for (int j = 0; j < taps; j++)
+    const auto& level = (v.round ? v.lap->levels : v.sample->levels)[v.level];
+    const int base = v.round ? v.lap->base >> v.level : 0;
+    v.l = level.data(0) - base;
+    v.r = level.right.empty() ? nullptr : level.data(1) - base;
+    v.stop = !v.round     ? one * (v.looping ? v.lap->enter : v.region->end)
+             : v.looping ? one * v.lap->leave
+                         : v.quit;
+    v.direct = v.even && !(v.phase & ((one << v.level) - 1));
+}
+// The voice has come to the end of what it reads: go round the loop, or say that the sample is over.
+bool around(Voice& v)
+{
+    while (v.phase >= v.stop)
     {
-        int i = from + j;
-        if (v.looping && i >= v.loopEnd)
-            i = v.loopStart + (i - v.loopEnd) % n;
-        else if (v.wrapped && i < v.loopStart)
-            i = v.loopEnd - 1 - (v.loopStart - 1 - i) % n;
-        temp[j] = (i < 0 || i >= v.end) ? 0 : x[i];
+        if (!v.looping)
+        {
+            if (!v.round)
+                return false;
+            const int length = v.lap->end - v.lap->start;
+            v.phase -= one * ((int(v.phase >> 32) - v.lap->start) / length * length);
+            v.round = false;
+        }
+        else if (!v.round)
+            v.round = true;
+        else
+        {
+            v.phase -= one * v.lap->back;
+            v.round = v.lap->whole;
+        }
+        aim(v);
     }
-    return dot(temp, k);
+    return true;
+}
+// What is left of a voice that fades, `i` frames on: a bow that starts and ends level.
+inline float bow(const Voice& v, int i)
+{
+    const float x = (v.remain - 1 - i) * v.attackInc;
+    return x * x * (3 - 2 * x);
 }
 inline float saturated(float x)
 {
     return x / (1 + .64f * std::abs(x));
 }
+// 2 to the x, good to fourteen digits. The C library's takes over a thousand instructions on the SP-16,
+// and every note needs a few.
+double raise(double x)
+{
+    const int whole = int(x + 1000.5) - 1000;
+    const double f = (x - whole) * .693147180559945309;
+    const double y =
+        1 + f * (1 + f * (1. / 2 + f * (1. / 6 + f * (1. / 24 + f * (1. / 120 + f * (1. / 720 + f * (1. / 5040 +
+        f * (1. / 40320 + f * (1. / 362880 + f * (1. / 3628800 + f * (1. / 39916800)))))))))));
+    const int64_t bits = int64_t(whole + 1023) << 52;
+    double scale;
+    memcpy(&scale, &bits, sizeof(scale));
+    return y * scale;
+}
+float exponential(double x)
+{
+    return float(raise(x * 1.44269504088896341));
+}
+// The logarithm to base 10, to a float's precision. Nothing at all counts as -38.
+float logarithm(float x)
+{
+    int32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    // The part from 1 / sqrt 2 to sqrt 2 and the power of two that is left.
+    const int power = (bits - 0x3f3504f3) >> 23;
+    bits -= power * (1 << 23);
+    memcpy(&x, &bits, sizeof(x));
+    const double t = (double(x) - 1) / (double(x) + 1), q = t * t;
+    const double y = t * (1 + q * (1. / 3 + q * (1. / 5 + q * (1. / 7 + q * (1. / 9 + q * (1. / 11))))));
+    return float(power * .301029995663981195 + y * .868588963806503655);
+}
 float db(float d)
 {
-    return std::exp2(.16609640474f * d);
+    return float(raise(.166096404744368117 * d));
 }
 // 2 to the x for what moves while a note sounds, to a float's precision and without a call. x is within +-60.
 float power2(float x)
@@ -128,7 +165,7 @@ float triangle(float turns)
 }
 template <class E> bool matches(const Voice& v, const E& e)
 {
-    return e.port_index <= 0 && (e.key < 0 || e.key == v.key) && (e.channel < 0 || e.channel == v.ch) &&
+    return v.stage != Fade && e.port_index <= 0 && (e.key < 0 || e.key == v.key) && (e.channel < 0 || e.channel == v.ch) &&
            (e.note_id < 0 || e.note_id == v.id);
 }
 bool next(Voice& v)
@@ -245,18 +282,16 @@ void Engine::control(int i, float x)
 // The speed without what the envelopes and LFOs add.
 void Engine::bent(Voice& v, float semis)
 {
-    v.speed = (v.sample->rate / rate) * std::exp2((double(v.pitch) + 100 * semis) / 1200.);
+    v.speed = (v.sample->rate / rate) * raise((double(v.pitch) + 100 * semis) * (1. / 1200));
     tune(v);
 }
 void Engine::tune(Voice& v)
 {
-    const auto& r = *v.region;
     double speed = v.warp == 0 ? v.speed : v.speed * power2(v.warp * (1.f / 1200));
     speed = std::clamp(speed, 1. / 65536, 4096.);
     v.step = int64_t(speed * one + .5);
     int m = 0;
-    while (speed > 2 && m + 1 < int(v.sample->levels.size()) && (r.end - r.offset) >> (m + 1) &&
-           (r.loop < Sustain || (r.loopEnd - r.loopStart) >> (m + 1) >= taps))
+    while (speed > 2 && m + 1 < int(v.sample->levels.size()))
     {
         m++;
         speed *= .5;
@@ -264,10 +299,29 @@ void Engine::tune(Voice& v)
     v.level = m;
     const double over = 16 * (speed - 1);
     v.band = std::clamp(int(over) + (over > int(over)), 0, bands - 1);
-    v.direct = speed == 1 && !(v.phase & ((one << m) - 1));
-    v.end = (r.end + (1 << m) - 1) >> m;
-    v.loopStart = r.loopStart >> m;
-    v.loopEnd = (r.loopEnd + (1 << m) - 1) >> m;
+    v.even = speed == 1;
+    // Whole steps of 2^-32 of the frames that it reads, so that nothing is lost on the way there.
+    v.step = v.step >> m << m;
+    v.phase = v.phase >> m << m;
+    aim(v);
+}
+// Lets go of the loop: the voice moves over to the sample as soon as the frames around it are the same there.
+void Engine::unloop(Voice& v)
+{
+    if (!v.looping)
+        return;
+    v.looping = false;
+    if (v.round)
+    {
+        const int past = int(v.phase >> 32) - v.lap->start, length = v.lap->end - v.lap->start;
+        const int clear = std::min((v.level ? 43 : 12) << v.level, length - 1);
+        if (past < length)
+            v.round = false;
+        else
+            v.quit = v.phase + one * std::max(0, clear - past % length);
+    }
+    aim(v);
+    around(v);
 }
 void Engine::loudness(Voice& v)
 {
@@ -297,7 +351,7 @@ float Engine::contour(const Voice& v, int i, float at) const
     {
         float x = at / s[Up];
         // A SoundFont's modulation rises fast and then flattens out.
-        return v.region->decibels ? std::max(0.f, 1 + .4166667f * std::log10(x)) : x;
+        return v.region->decibels ? std::max(0.f, 1 + .4166667f * logarithm(x)) : x;
     }
     at -= s[Up] + s[Stay];
     return at <= 0 ? 1.f : std::max(s[Rest], 1 - at / s[Down]);
@@ -385,7 +439,7 @@ void Engine::expression(Voice& v)
 {
     float f = v.press * param[Pressure] * .01f;
     float d = std::clamp(v.shade + param[Tone] * .01f + .55f * f, 0.f, 1.f);
-    v.cutTarget = d == 1 ? 1 : 1 - std::exp(-float(6.2831853 / rate) * 180 * std::exp2(6.8f * d));
+    v.cutTarget = d == 1 ? 1 : 1 - exponential(-6.2831853 / rate * 180 * raise(6.8 * d));
     float pan = std::clamp(v.pan + v.exprPan, -1.f, 1.f);
     bool stereo = !v.sample->levels[0].right.empty();
     v.left = v.amp * std::sqrt(stereo ? std::min(1.f, 1 - pan) : .5f - .5f * pan);
@@ -404,7 +458,7 @@ void Engine::release(int i)
 {
     auto& v = voice[i];
     v.held = false;
-    if (v.region->loop == Once || v.stage == ReleaseLevel)
+    if (v.region->loop == Once || v.stage >= ReleaseLevel)
         return;
     if (v.delay || v.env == 0)
     {
@@ -420,7 +474,7 @@ void Engine::release(int i)
         v.releasedAt = v.age;
     }
     if (v.region->loop == Sustain)
-        v.looping = false;
+        unloop(v);
 }
 void Engine::midi(const clap_event_midi_t& e)
 {
@@ -496,7 +550,7 @@ const struct Concave
     Concave()
     {
         for (int i = 0; i < 127; i++)
-            at[i] = std::min(1.f, -.41666667f * std::log10((127 - i) / 127.f));
+            at[i] = std::min(1.f, -.41666667f * logarithm((127 - i) / 127.f));
         at[127] = 1;
     }
 } concave;
@@ -583,6 +637,52 @@ int Engine::follow(Voice& v, int velocity)
     shift(o.lfo[0].toVolume, 13, .1f, 96);
     return int(std::clamp(sum[0] + 32768 * sum[4], -1.e9f, 1.e9f));
 }
+// Fades a voice out where it is. Stopping it dead is a click, even with a tail.
+void Engine::cut(int i, double seconds)
+{
+    auto& v = voice[i];
+    if (v.stage == Fade)
+        return;
+    if (v.delay || v.env == 0)
+    {
+        stop(i);
+        return;
+    }
+    v.stage = Fade;
+    v.remain = std::max(1, int(seconds * rate));
+    v.attackInc = 1.f / v.remain;
+    v.life = INT32_MAX;
+}
+// Of sixteen voices that sound, the faintest that was let go makes room for the next, or else the oldest.
+// It fades. When there are too many of those, the faintest of them goes at once.
+void Engine::makeRoom()
+{
+    int sounding = 0, victim = -1, least = -1;
+    auto loud = [&](int j) { return voice[j].env * voice[j].runGain * (voice[j].stage == Fade ? voice[j].remain : 1); };
+    for (int j = 0; j < active; j++)
+    {
+        const auto& v = voice[j];
+        if (v.stage == Fade)
+        {
+            if (least < 0 || loud(j) < loud(least))
+                least = j;
+            continue;
+        }
+        sounding++;
+        if (victim >= 0)
+        {
+            const bool free = v.stage == ReleaseLevel, other = voice[victim].stage == ReleaseLevel;
+            if (free != other ? other : free ? loud(j) >= loud(victim) : v.serial - voice[victim].serial < 1u << 31)
+                continue;
+        }
+        victim = j;
+    }
+    // Briefly: this comes on top of a full set of voices, and the new note covers what a longer one would save.
+    if (sounding == polyphony)
+        cut(victim, .00145);
+    if (active == polyphony + fading)
+        stop(least >= 0 ? least : victim);
+}
 void Engine::note(const clap_event_note_t& e)
 {
     if (!bank || e.key < 0 || e.key >= 128 || e.channel < 0 || e.channel >= 16 || e.port_index != 0 ||
@@ -647,20 +747,8 @@ void Engine::note(const clap_event_note_t& e)
         if (r.group)
             for (int j = active - 1; j >= 0; j--)
                 if (voice[j].region->offBy == r.group && voice[j].serial != strike)
-                    stop(j);
-        if (active == polyphony)
-        {
-            int victim = 0;
-            for (int j = 1; j < active; j++)
-            {
-                const auto& a = voice[j];
-                const auto& b = voice[victim];
-                bool ra = a.stage == ReleaseLevel, rb = b.stage == ReleaseLevel;
-                if (ra != rb ? ra : (ra ? a.env < b.env : strike - a.serial > strike - b.serial))
-                    victim = j;
-            }
-            stop(victim);
-        }
+                    cut(j);
+        makeRoom();
         auto& v = voice[active++];
         v = {};
         v.serial = strike;
@@ -676,6 +764,7 @@ void Engine::note(const clap_event_note_t& e)
         const Tones& own = v.own;
         v.pitch = (v.played - r.root) * r.keytrack + own.tune;
         v.looping = r.loop >= Sustain;
+        v.lap = r.lap >= 0 ? &bank->laps[r.lap] : nullptr;
         float a = own.attack + param[Attack] * .001f, offset = param[Start] * .001f;
         float u = hit / 127.f;
         v.amp = own.gain * std::sqrt(fade) *
@@ -715,6 +804,7 @@ void Engine::note(const clap_event_note_t& e)
         if (shift || v.reverse)
             a = std::max(a, .001f);
         bent(v, bend[v.ch]);
+        around(v);
         v.vol = v.swell = 1;
         v.press = pressure[v.ch];
         expression(v);
@@ -724,7 +814,7 @@ void Engine::note(const clap_event_note_t& e)
         auto frames = [&](float s, float track = 0.f)
         {
             if (track != 0)
-                s *= std::exp2((60 - v.played) * track / 1200.f);
+                s *= float(raise((60 - v.played) * track * (1. / 1200)));
             return int(std::clamp(double(s), 0., 100.) * rate + .5);
         };
         v.delay = frames(own.delay);
@@ -735,15 +825,15 @@ void Engine::note(const clap_event_note_t& e)
         v.floor = own.sustain;
         if (r.decibels && v.decay)
         {
-            v.decayMul = std::exp(-11.512925f / v.decay);
-            v.decay = int(v.decay * std::clamp(-.2f * std::log10(std::max(own.sustain, 1.e-5f)), 0.f, 1.f));
+            v.decayMul = exponential(-11.512925 / v.decay);
+            v.decay = int(v.decay * std::clamp(-.2f * logarithm(std::max(own.sustain, 1.e-5f)), 0.f, 1.f));
             v.floor = 0;
         }
         else
-            v.decayMul = v.decay ? std::exp(-6.907755f / v.decay) : 0;
+            v.decayMul = v.decay ? exponential(-6.907755 / v.decay) : 0;
         // Any shorter and the end of a note is a click.
         float release = std::max(.008f, own.release * param[Release] * .01f);
-        v.releaseMul = std::exp((r.decibels ? -11.512925f : -9.21034f) / std::max(1, frames(release)));
+        v.releaseMul = exponential((r.decibels ? -11.512925 : -9.21034) / std::max(1, frames(release)));
         v.releasedAt = -1;
         for (int i = 0; i < 2; i++)
             if (own.env[i].used())
@@ -796,14 +886,7 @@ void Engine::event(const clap_event_header_t* h)
         bool choke = h->type == CLAP_EVENT_NOTE_CHOKE;
         const bool everything = e.note_id < 0 && e.key < 0 && e.channel < 0;
         if (everything)
-        {
             rewind();
-            if (choke)
-            {
-                silence();
-                return;
-            }
-        }
         for (int j = active - 1; j >= 0; j--)
         {
             auto& v = voice[j];
@@ -811,7 +894,7 @@ void Engine::event(const clap_event_header_t* h)
                 continue;
             if (choke)
             {
-                stop(j);
+                cut(j);
                 continue;
             }
             // A pedal holds what the hands let go. The host's own stop is no hand.
@@ -868,52 +951,202 @@ namespace
 {
 #ifndef PALETTE_REFERENCE
 constexpr int longest = 64;
-// Frames of a note that holds still, away from the loop's seam: four frames at once where a frame of the
-// sample is a frame of the output, contiguous windows otherwise.
-template <bool Stereo, bool Direct>
-[[gnu::noinline]] void hold(Voice& v, const Level& level, float* left, float* right, int n)
+// Adds frames to one side, all with the same gain.
+inline void add(float* to, const float* x, float gain, int n)
 {
-    const float al = v.env * v.runGain * v.left, ar = v.env * v.runGain * v.right;
-    const float *l = level.left.data(), *r = level.right.data();
-    float a = 0, b = 0;
-    if constexpr (Direct)
+    int i = 0;
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(to + i, vmlaq_n_f32(vld1q_f32(to + i), vld1q_f32(x + i), gain));
+#endif
+    for (; i < n; i++)
+        to[i] += gain * x[i];
+}
+// `n` places in a row, each read as above, in one channel or two.
+#if defined(__arm__) && defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+#define PALETTE_WINDOW(first, second)                                                                        \
+    "vld1.32 {d16-d19}, [%[at]]!\n\t" first "vld1.32 {d20-d23}, [%[k]:128]!\n\t"                             \
+    "vld1.32 {d24-d27}, [%[j]:128]!\n\t" second
+#define PALETTE_SUMS(op, x0, x1, a0, a1, b0, b1)                                                             \
+    op " " a0 ", " x0 ", q10\n\t" op " " a1 ", " x1 ", q11\n\t" op " " b0 ", " x0 ", q12\n\t" op " " b1      \
+       ", " x1 ", q13\n\t"
+// The four parts of both rows' sums for each place. GCC works out an address for every load, and one sum
+// waits for the last if each is finished on its own. Only memory shows what the assembly did, so it has
+// to be volatile to stay.
+template <bool Stereo>
+void sums(const float* x, const float* y, int64_t place, int64_t step, const float (*table)[taps], float* part, int n)
+{
+    uint32_t low = uint32_t(place), high = uint32_t(uint64_t(place) >> 32);
+    const uint32_t by[2] = {uint32_t(step), uint32_t(uint64_t(step) >> 32)};
+    const float *at, *other, *k, *j;
+#define PALETTE_NEXT                                                                                         \
+    "1:\n\t"                                                                                                 \
+    "lsr %[k], %[low], #27\n\t"                                                                              \
+    "ldr %[j], %[lowStep]\n\t"                                                                               \
+    "add %[at], %[x], %[high], lsl #2\n\t"                                                                   \
+    "add %[k], %[k], %[k], lsl #1\n\t"
+#define PALETTE_ROWS                                                                                         \
+    "adds %[low], %[low], %[j]\n\t"                                                                          \
+    "ldr %[j], %[highStep]\n\t"                                                                              \
+    "add %[k], %[table], %[k], lsl #5\n\t"                                                                   \
+    "adc %[high], %[high], %[j]\n\t"                                                                         \
+    "add %[j], %[k], #96\n\t"
+    if constexpr (Stereo)
+        asm volatile(PALETTE_NEXT "add %[other], %[y], %[high], lsl #2\n\t" PALETTE_ROWS PALETTE_WINDOW(
+                         "vld1.32 {d28-d31}, [%[other]]!\n\t",
+                         PALETTE_SUMS("vmul.f32", "q8", "q9", "q0", "q1", "q2", "q3")
+                             PALETTE_SUMS("vmul.f32", "q14", "q15", "q4", "q5", "q6", "q7")) ".rept 2\n\t"
+                         PALETTE_WINDOW("vld1.32 {d28-d31}, [%[other]]!\n\t",
+                                        PALETTE_SUMS("vmla.f32", "q8", "q9", "q0", "q1", "q2", "q3")
+                                            PALETTE_SUMS("vmla.f32", "q14", "q15", "q4", "q5", "q6", "q7"))
+                     ".endr\n\t"
+                     "subs %[n], %[n], #1\n\t"
+                     "vadd.f32 q0, q0, q1\n\t"
+                     "vadd.f32 q1, q2, q3\n\t"
+                     "vadd.f32 q2, q4, q5\n\t"
+                     "vadd.f32 q3, q6, q7\n\t"
+                     "vst1.32 {d0-d3}, [%[part]:128]!\n\t"
+                     "vst1.32 {d4-d7}, [%[part]:128]!\n\t"
+                     "bne 1b"
+                     : [low] "+&r"(low), [high] "+&r"(high), [part] "+&r"(part), [n] "+&r"(n), [at] "=&r"(at),
+                       [other] "=&r"(other), [k] "=&r"(k), [j] "=&r"(j)
+                     : [x] "r"(x), [y] "r"(y), [table] "r"(table), [lowStep] "m"(by[0]), [highStep] "m"(by[1])
+                     : "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q12", "q13",
+                       "q14", "q15", "cc", "memory");
+    else
+        asm volatile(PALETTE_NEXT PALETTE_ROWS PALETTE_WINDOW(
+                         "", PALETTE_SUMS("vmul.f32", "q8", "q9", "q0", "q1", "q2", "q3")) ".rept 2\n\t"
+                         PALETTE_WINDOW("", PALETTE_SUMS("vmla.f32", "q8", "q9", "q0", "q1", "q2", "q3"))
+                     ".endr\n\t"
+                     "subs %[n], %[n], #1\n\t"
+                     "vadd.f32 q0, q0, q1\n\t"
+                     "vadd.f32 q1, q2, q3\n\t"
+                     "vst1.32 {d0-d3}, [%[part]:128]!\n\t"
+                     "bne 1b"
+                     : [low] "+&r"(low), [high] "+&r"(high), [part] "+&r"(part), [n] "+&r"(n), [at] "=&r"(at),
+                       [k] "=&r"(k), [j] "=&r"(j)
+                     : [x] "r"(x), [table] "r"(table), [lowStep] "m"(by[0]), [highStep] "m"(by[1])
+                     : "q0", "q1", "q2", "q3", "q8", "q9", "q10", "q11", "q12", "q13", "cc", "memory");
+#undef PALETTE_NEXT
+#undef PALETTE_ROWS
+}
+#undef PALETTE_WINDOW
+#undef PALETTE_SUMS
+template <bool Stereo>
+void sweep(const float* l, const float* r, int64_t place, int64_t step, const float (*table)[taps], float* a,
+           float* b, int n)
+{
+    constexpr int size = Stereo ? 16 : 8;
+    alignas(16) float parts[longest * size];
+    sums<Stereo>(l - (taps / 2 - 1), r - (taps / 2 - 1), place, step, table, parts, n);
+    const uint32_t low = uint32_t(place), by = uint32_t(step);
+    uint32x4_t places = vdupq_n_u32(low);
+    places = vsetq_lane_u32(low + by, places, 1);
+    places = vsetq_lane_u32(low + 2 * by, places, 2);
+    places = vsetq_lane_u32(low + 3 * by, places, 3);
+    const uint32x4_t next = vdupq_n_u32(4 * by);
+    for (int i = 0; i < n; i += 4)
     {
-        const int first = int(v.phase >> (32 + v.level));
+        const float32x4_t way = vcvtq_n_f32_u32(vshlq_n_u32(places, 5), 32);
+        places = vaddq_u32(places, next);
+        auto finish = [&](const float* part, float* to)
+        {
+            // Each load takes the parts of a place's two sums apart, so that one addition does for both.
+            auto pair = [&](int which)
+            {
+                const auto both = vld2q_f32(part + which * size);
+                const auto sum = vaddq_f32(both.val[0], both.val[1]);
+                return vpadd_f32(vget_low_f32(sum), vget_high_f32(sum));
+            };
+            const auto rows = vuzpq_f32(vcombine_f32(pair(0), pair(1)), vcombine_f32(pair(2), pair(3)));
+            vst1q_f32(to, vmlaq_f32(rows.val[0], vsubq_f32(rows.val[1], rows.val[0]), way));
+        };
+        finish(parts + i * size, a + i);
+        if constexpr (Stereo)
+            finish(parts + i * size + 8, b + i);
+    }
+}
+#else
+template <bool Stereo>
+void sweep(const float* l, const float* r, int64_t place, int64_t step, const float (*table)[taps], float* a,
+           float* b, int n)
+{
+    for (int i = 0; i < n; i++, place += step)
+    {
+        a[i] = read(l, place, table);
+        if constexpr (Stereo)
+            b[i] = read(r, place, table);
+    }
+}
+#endif
+// The next frames of a voice, none of them past the end of what it reads.
+template <bool Stereo> [[gnu::noinline]] void gather(Voice& v, float* a, float* b, int n)
+{
+    const int64_t place = v.phase >> v.level, step = (v.reverse ? -v.step : v.step) >> v.level;
+    if (v.direct)
+    {
+        const int first = int(place >> 32), way = v.reverse ? -1 : 1;
         for (int i = 0; i < n; i++)
         {
-            a = l[first + i];
-            b = Stereo ? r[first + i] : a;
-            left[i] += al * a;
-            right[i] += ar * b;
+            a[i] = v.l[first + i * way];
+            if constexpr (Stereo)
+                b[i] = v.r[first + i * way];
         }
     }
     else
-    {
-        const auto table = kernels[v.band];
-        const int shift = v.level;
-        const int64_t step = v.step;
-        int64_t phase = v.phase;
-        for (int i = 0; i < n; i++, phase += step)
-        {
-            const Spot at = spot(phase, shift);
-            const auto k = table[at.between >> 22];
-            a = dot(l + at.frame - 11, k);
-            b = Stereo ? dot(r + at.frame - 11, k) : a;
-            left[i] += al * a;
-            right[i] += ar * b;
-        }
-    }
-    v.lastL = al * a;
-    v.lastR = ar * b;
-    v.lpL = a;
-    if constexpr (Stereo)
-        v.lpR = b;
+        sweep<Stereo>(v.l, v.r, place, step, kernels[v.band], a, b, n);
+    v.phase += v.reverse ? -(n * v.step) : n * v.step;
 }
-// Frames that stay in one stage and clear of the loop's seam and the sample's end, with each step in a
-// loop of its own: the arithmetic of the general path below, in the same order. It leaves the voice as
-// it was and says no when the voice would fall silent on the way.
-template <bool Stereo, bool Direct>
-[[gnu::noinline]] bool stretch(Voice& v, const Level& level, float* left, float* right, int n, float glide)
+// Frames of a note that holds still.
+template <bool Stereo> [[gnu::noinline]] void hold(Voice& v, float* left, float* right, int n)
+{
+    float a[longest], b[longest];
+    gather<Stereo>(v, a, b, n);
+    const float* other = Stereo ? b : a;
+    const float al = v.env * v.runGain * v.left, ar = v.env * v.runGain * v.right;
+    add(left, a, al, n);
+    add(right, other, ar, n);
+    v.lastL = al * a[n - 1];
+    v.lastR = ar * other[n - 1];
+    v.lpL = a[n - 1];
+    if constexpr (Stereo)
+        v.lpR = b[n - 1];
+}
+// Adds frames to one side, each with its own gain.
+inline void add(float* to, const float* x, const float* gain, float side, int n)
+{
+    int i = 0;
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(to + i, vmlaq_f32(vld1q_f32(to + i), vmulq_n_f32(vld1q_f32(gain + i), side), vld1q_f32(x + i)));
+#endif
+    for (; i < n; i++)
+        to[i] += gain[i] * side * x[i];
+}
+inline void scale(float* x, float by, int n)
+{
+    int i = 0;
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(x + i, vmulq_n_f32(vld1q_f32(x + i), by));
+#endif
+    for (; i < n; i++)
+        x[i] *= by;
+}
+inline void limit(float* x, float by, int n)
+{
+    int i = 0;
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(x + i, vminq_f32(vmaxq_f32(vmulq_n_f32(vld1q_f32(x + i), by), vdupq_n_f32(-1)), vdupq_n_f32(1)));
+#endif
+    for (; i < n; i++)
+        x[i] = std::clamp(x[i] * by, -1.f, 1.f);
+}
+// Frames that stay in one stage, with each step in a loop of its own: the arithmetic of the general path
+// below, in the same order. It leaves the voice as it was and says no when the voice would fall silent on
+// the way.
+template <bool Stereo> [[gnu::noinline]] bool stretch(Voice& v, float* left, float* right, int n, float glide)
 {
     float gain[longest], cuts[longest], a[longest], b[longest];
     float env = v.env;
@@ -929,51 +1162,31 @@ template <bool Stereo, bool Direct>
     else if (v.stage == ReleaseLevel)
         for (int i = 0; i < n; i++)
             gain[i] = env *= v.releaseMul;
+    else if (v.stage == Fade)
+        for (int i = 0; i < n; i++)
+            gain[i] = env * bow(v, i);
     else
         std::fill_n(gain, n, env);
     // Both of these only ever fall.
     if (env < quiet && (v.stage == ReleaseLevel || (v.stage == Decay && v.own.sustain < quiet)))
         return false;
     v.env = env;
-    const float *l = level.left.data(), *r = level.right.data();
-    if constexpr (Direct)
-    {
-        const int first = int(v.phase >> (32 + v.level));
-        std::copy_n(l + first, n, a);
-        if constexpr (Stereo)
-            std::copy_n(r + first, n, b);
-        v.phase += int64_t(n) * v.step;
-    }
-    else
-    {
-        const auto table = kernels[v.band];
-        const int shift = v.level;
-        const int64_t step = v.step;
-        int64_t phase = v.phase;
-        for (int i = 0; i < n; i++, phase += step)
-        {
-            const Spot at = spot(phase, shift);
-            const auto k = table[at.between >> 22];
-            const int from = at.frame - 11;
-            // The first windows begin in the silence before the sample.
-            const float* window = from >= 0 ? l + from : level.prefix.data() + from + 11;
-            a[i] = dot(window, k);
-            if constexpr (Stereo)
-                b[i] = dot(from >= 0 ? r + from : window + Level::prefixFrames, k);
-        }
-        v.phase = phase;
-    }
+    gather<Stereo>(v, a, b, n);
     if (v.filter)
     {
-        auto run = [&](float* x, float& first, float& second)
+        const bool moves = v.b0Step != 0 || v.a1Step != 0 || v.a2Step != 0;
+        auto run = [&](float* x, float& first, float& second, auto moving)
         {
             float b0 = v.b0, a1 = v.a1, a2 = v.a2, s1 = first, s2 = second;
             const float mid = v.mid, last = v.last, b0Step = v.b0Step, a1Step = v.a1Step, a2Step = v.a2Step;
             for (int i = 0; i < n; i++)
             {
-                b0 += b0Step;
-                a1 += a1Step;
-                a2 += a2Step;
+                if constexpr (moving)
+                {
+                    b0 += b0Step;
+                    a1 += a1Step;
+                    a2 += a2Step;
+                }
                 const float in = b0 * x[i], y = in + s1;
                 s1 = mid * in - a1 * y + s2;
                 s2 = last * in - a2 * y;
@@ -983,12 +1196,21 @@ template <bool Stereo, bool Direct>
             second = s2;
             return std::array<float, 3>{b0, a1, a2};
         };
-        const auto end = run(a, v.s1L, v.s2L);
-        if constexpr (Stereo)
-            run(b, v.s1R, v.s2R);
-        v.b0 = end[0];
-        v.a1 = end[1];
-        v.a2 = end[2];
+        if (moves)
+        {
+            const auto end = run(a, v.s1L, v.s2L, std::true_type{});
+            if constexpr (Stereo)
+                run(b, v.s1R, v.s2R, std::true_type{});
+            v.b0 = end[0];
+            v.a1 = end[1];
+            v.a2 = end[2];
+        }
+        else
+        {
+            run(a, v.s1L, v.s2L, std::false_type{});
+            if constexpr (Stereo)
+                run(b, v.s1R, v.s2R, std::false_type{});
+        }
     }
     if (v.drive)
         for (int i = 0; i < n; i++)
@@ -1020,11 +1242,7 @@ template <bool Stereo, bool Direct>
         v.runGain = force;
     }
     else
-    {
-        const float force = v.runGain;
-        for (int i = 0; i < n; i++)
-            gain[i] *= force;
-    }
+        scale(gain, v.runGain, n);
     if (gliding || v.cut < .99999f)
     {
         auto run = [&](float* x, float& state)
@@ -1050,29 +1268,17 @@ template <bool Stereo, bool Direct>
     }
     const float* other = Stereo ? b : a;
     const float gl = v.left, gr = v.right;
-    for (int i = 0; i < n; i++)
-    {
-        left[i] += gain[i] * gl * a[i];
-        right[i] += gain[i] * gr * other[i];
-    }
+    add(left, a, gain, gl, n);
+    add(right, other, gain, gr, n);
     v.lastL = gain[n - 1] * gl * a[n - 1];
     v.lastR = gain[n - 1] * gr * other[n - 1];
-    v.life -= n;
-    v.remain -= n;
     return true;
 }
 #endif
-template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right, int n, float glide);
 // The general path, a frame at a time.
-template <bool Stereo, bool Direct>
-[[gnu::noinline]] bool walk(Voice& v, float* left, float* right, int n, float glide)
+template <bool Stereo> [[gnu::noinline]] bool walk(Voice& v, float* left, float* right, int n, float glide)
 {
-    const auto& level = v.sample->levels[v.level];
-    const float *l = level.left.data(), *r = level.right.data();
-    const auto& z = *v.region;
-    const int64_t stop = one * (v.looping ? z.loopEnd : z.end);
-    const int64_t begin = one * z.offset;
-    const int64_t period = one * (z.loopEnd - z.loopStart);
+    const int64_t begin = one * v.region->offset;
     const auto table = kernels[v.band];
     const float floor = v.floor;
     const bool fades = v.own.sustain < quiet;
@@ -1080,59 +1286,10 @@ template <bool Stereo, bool Direct>
     v.delay -= start;
     for (int i = start; i < n; i++)
     {
-        const Spot at = spot(v.phase, v.level);
-        const int x = at.frame;
-        float a, b = 0;
-        if constexpr (Direct)
-        {
-            a = l[x];
-            if constexpr (Stereo)
-                b = r[x];
-        }
-        else
-        {
-            auto k = table[at.between >> 22];
-            int from = x - 11;
-            if (from >= (v.wrapped ? v.loopStart : 0) && from + taps <= (v.looping ? v.loopEnd : v.end))
-            {
-                a = dot(l + from, k);
-                if constexpr (Stereo)
-                    b = dot(r + from, k);
-            }
-            else
-            {
-#ifndef PALETTE_REFERENCE
-                // At a chord onset the first window can begin 11 frames before
-                // the PCM. Shared silence here avoids gathering 24 taps on
-                // every interpolated frame until the window reaches the body.
-                if (from < 0 && !v.wrapped && !level.prefix.empty() &&
-                    from + taps <= (v.looping ? v.loopEnd : v.end))
-                {
-                    const float* prefix = level.prefix.data() + x;
-                    a = dot(prefix, k);
-                    if constexpr (Stereo)
-                        b = dot(prefix + Level::prefixFrames, k);
-                }
-                // The first passage can include the original attack. Only fully
-                // cyclic spans may read the prepared window across the seam.
-                else if (v.looping && !v.level && (v.wrapped || from >= v.loopStart))
-                {
-                    int boundary = from < v.loopStart ? v.loopStart : v.loopEnd;
-                    int index = taps + from - boundary;
-                    const float* seam = z.seam.data() + index;
-                    a = dot(seam, k);
-                    if constexpr (Stereo)
-                        b = dot(seam + taps * 2, k);
-                }
-                else
-#endif
-                {
-                    a = edge(v, l, k, from);
-                    if constexpr (Stereo)
-                        b = edge(v, r, k, from);
-                }
-            }
-        }
+        const int64_t place = v.phase >> v.level;
+        float a = v.direct ? v.l[place >> 32] : read(v.l, place, table), b = 0;
+        if constexpr (Stereo)
+            b = v.direct ? v.r[place >> 32] : read(v.r, place, table);
         if (v.stage == Rise)
             v.env += v.attackInc;
         else if (v.stage == Decay)
@@ -1186,7 +1343,7 @@ template <bool Stereo, bool Direct>
         }
         if constexpr (!Stereo)
             b = a;
-        float amp = v.env * v.runGain;
+        float amp = (v.stage == Fade ? v.env * bow(v, 0) : v.env) * v.runGain;
         v.lastL = amp * v.left * a;
         v.lastR = amp * v.right * b;
         left[i] += v.lastL;
@@ -1213,74 +1370,55 @@ template <bool Stereo, bool Direct>
         else
         {
             v.phase += v.step;
-            if (v.phase >= stop)
+            if (v.phase >= v.stop && !around(v))
             {
-                if (!v.looping)
-                {
-                    v.rest = n - i - 1;
-                    return false;
-                }
-                v.phase -= period;
-                if (v.phase >= stop)
-                    v.phase = one * z.loopStart + (v.phase - stop) % period;
-                v.wrapped = true;
-                if constexpr (Direct)
-                    if (period & ((one << v.level) - 1))
-                    {
-                        v.direct = false;
-                        return mix<Stereo, false>(v, left + i + 1, right + i + 1, n - i - 1, glide);
-                    }
+                v.rest = n - i - 1;
+                return false;
             }
         }
     }
     return true;
 }
-template <bool Stereo, bool Direct> bool mix(Voice& v, float* left, float* right, int n, float glide)
+template <bool Stereo> bool mix(Voice& v, float* left, float* right, int n, float glide)
 {
 #ifndef PALETTE_REFERENCE
-    const auto& level = v.sample->levels[v.level];
-    const int64_t stop = one * (v.looping ? v.region->loopEnd : v.region->end);
-    if (v.delay == 0 && v.stage == SustainLevel && v.cut == 1 && !v.settle && !v.drive && !v.filter &&
-        !v.reverse && v.remain > n && v.life > n && n > 1 && n <= 64)
+    while (n && !v.delay)
     {
-        int first = int(v.phase >> (32 + v.level));
-        int64_t finalPhase = v.phase + int64_t(n) * v.step;
-        int last = int(finalPhase >> (32 + v.level));
-        if (finalPhase < stop &&
-            (Direct || (first >= (v.wrapped ? v.loopStart : 0) + 11 && last + 12 < (v.looping ? v.loopEnd : v.end))))
+        // As far as the frame that takes it past the end of what it reads, at most.
+        int m = std::min({n, longest, v.remain});
+        const int64_t room = v.reverse ? v.phase - one * v.region->offset : v.stop - 1 - v.phase;
+        const bool ends = m * v.step > room;
+        if (ends)
         {
-            hold<Stereo, Direct>(v, level, left, right, n);
-            v.phase = finalPhase;
-            v.life -= n;
-            v.remain -= n;
-            return true;
+            int clear = 0;
+            for (int more = longest / 2; more; more /= 2)
+                if ((clear + more) * v.step <= room)
+                    clear += more;
+            m = clear + 1;
+        }
+        if (v.life <= m)
+            break;
+        if (v.stage == SustainLevel && v.cut == 1 && !v.settle && !v.drive && !v.filter)
+            hold<Stereo>(v, left, right, m);
+        else if (!stretch<Stereo>(v, left, right, m, glide))
+            break;
+        v.life -= m;
+        v.remain -= m;
+        if (!v.remain && !next(v))
+            return false;
+        left += m;
+        right += m;
+        n -= m;
+        if (ends && (v.reverse || !around(v)))
+        {
+            v.rest = n;
+            return false;
         }
     }
-    if (v.delay == 0 && !v.reverse && v.remain >= n && v.life > n && n <= longest)
-    {
-        const int64_t finalPhase = v.phase + int64_t(n) * v.step;
-        const int first = int(v.phase >> (32 + v.level)), last = int(finalPhase >> (32 + v.level));
-        const bool inside = v.wrapped ? first >= v.loopStart + 11 : first >= 11 || !level.prefix.empty();
-        if (finalPhase < stop && (Direct || (inside && last + 12 < (v.looping ? v.loopEnd : v.end))) &&
-            stretch<Stereo, Direct>(v, level, left, right, n, glide))
-            return v.remain || next(v);
-        // Near the loop's seam or the sample's end the first half may still be clear of it.
-        if (inside && n >= 16)
-        {
-            const int half = n / 2;
-            if (!mix<Stereo, Direct>(v, left, right, half, glide))
-            {
-                if (v.rest >= 0)
-                    v.rest += n - half;
-                return false;
-            }
-            if (Direct && v.direct)
-                return mix<Stereo, Direct>(v, left + half, right + half, n - half, glide);
-            return mix<Stereo, false>(v, left + half, right + half, n - half, glide);
-        }
-    }
+    if (!n)
+        return true;
 #endif
-    return walk<Stereo, Direct>(v, left, right, n, glide);
+    return walk<Stereo>(v, left, right, n, glide);
 }
 } // namespace
 void Engine::render(float* l, float* r, int n)
@@ -1319,10 +1457,7 @@ void Engine::render(float* l, float* r, int n)
 #endif
             if (v.moving)
                 v.age += m;
-            keep = stereo ? (v.direct ? mix<true, true>(v, l + at, r + at, m, glide)
-                                      : mix<true, false>(v, l + at, r + at, m, glide))
-                          : (v.direct ? mix<false, true>(v, l + at, r + at, m, glide)
-                                      : mix<false, false>(v, l + at, r + at, m, glide));
+            keep = stereo ? mix<true>(v, l + at, r + at, m, glide) : mix<false>(v, l + at, r + at, m, glide);
         }
         if (keep)
         {
@@ -1346,12 +1481,8 @@ void Engine::render(float* l, float* r, int n)
 #ifndef PALETTE_REFERENCE
     if (level == levelTarget && tailL == 0 && tailR == 0 && !falls)
     {
-        const float gain = level;
-        for (int i = 0; i < n; i++)
-        {
-            l[i] = std::clamp(l[i] * gain, -1.f, 1.f);
-            r[i] = std::clamp(r[i] * gain, -1.f, 1.f);
-        }
+        limit(l, level, n);
+        limit(r, level, n);
         return;
     }
 #endif

@@ -22,9 +22,7 @@ Sample flac(Bank& bank, const string& path)
     int n = int(f->totalPCMFrameCount), nc = f->channels;
     bank.reservePCM(n, nc);
     Level l;
-    l.left.resize(n);
-    if (nc == 2)
-        l.right.resize(n);
+    l.resize(n, nc == 2);
     vector<float> buf(4096 * nc);
     for (int i = 0; i < n; i += 4096)
     {
@@ -32,9 +30,8 @@ Sample flac(Bank& bank, const string& path)
         check(drflac_read_pcm_frames_f32(f.get(), count, buf.data()) == count, "Short FLAC read");
         for (unsigned j = 0; j < count; j++)
         {
-            l.left[i + j] = buf[j * nc];
-            if (nc == 2)
-                l.right[i + j] = buf[j * nc + 1];
+            for (int c = 0; c < nc; c++)
+                l.data(c)[i + j] = buf[j * nc + c];
         }
     }
     s.levels.push_back(std::move(l));
@@ -84,9 +81,7 @@ Sample wave(Bank& b, const string& path)
         }
     }
     Level l;
-    l.left.resize(n);
-    if (nc == 2)
-        l.right.resize(n);
+    l.resize(n, nc == 2);
     Bytes bytes(4096 * stride);
     for (int i = 0; i < n; i += 4096)
     {
@@ -110,7 +105,7 @@ Sample wave(Bank& b, const string& path)
                     x = (s16(p + 1) * 256 + p[0]) * (1.f / 8388608);
                 else
                     x = int32_t(u32(p)) * (1.f / 2147483648.f);
-                (c ? l.right : l.left)[i + j] = x;
+                l.data(c)[i + j] = x;
             }
     }
     s.levels.push_back(std::move(l));
@@ -294,7 +289,7 @@ struct Parser
             return;
         r.sample = sample(z.sample);
         const auto& s = b.samples[r.sample];
-        const int n = int(s.levels[0].left.size()), move = 12 * shift[0] + shift[1];
+        const int n = s.levels[0].frames(), move = 12 * shift[0] + shift[1];
         r.end = r.end ? std::min(r.end, n) : n;
         need(r.offset < r.end, "Offset past the sample");
         r.loop = z.mode < 0 ? (s.end ? Continuous : Dry) : Loop(z.mode);

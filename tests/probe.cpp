@@ -575,6 +575,86 @@ int main(int argc, char** argv)
             before.insert(before.end(), after.begin(), after.end());
             CHECK(jump(before) < .02 && run() == CLAP_PROCESS_SLEEP);
         }
+        // Two mono halves of a stereo recording sound the same from one voice, and leave room for twice the notes.
+        load("Twin.sf2");
+        vector<float> halves[2];
+        for (int program = 0; program < 2; program++)
+        {
+            if (program)
+                tap(312, 62);
+            halves[program] = strike(60, 90, 20000);
+            CHECK(std::abs(freq(halves[program], 0) - 440) < 5 && std::abs(freq(halves[program], 1) - 660) < 5);
+            CHECK(power(halves[program], 0) > .01);
+            for (int key = 61; key < 73; key++)
+                in.note(key, .8);
+            render(500);
+            for (int key = 61; key < 73; key++)
+                in.note(key, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+            render(8820);
+            CHECK((power(render(441), 0) > .001) == !program);
+        }
+        for (size_t i = 0; i < halves[0].size(); i++)
+            CHECK(std::abs(halves[0][i] - halves[1][i]) < 1.e-6f);
+        load("Plain.sfz");
+        // A cut note keeps its shape while it fades: the line it draws never bends much more than the tone does.
+        auto bend = [](const vector<float>& x)
+        {
+            float most = 0;
+            for (size_t i = 4; i < x.size(); i++)
+                most = std::max(most, std::abs(x[i] - 2 * x[i - 2] + x[i - 4]));
+            return most;
+        };
+        strike(60, 127, 4410);
+        const float still = bend(render(1000));
+        for (int late = 0; late < 100; late += 9)
+        {
+            auto cut = render(late + 100);
+            in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_CHOKE);
+            auto after = render(1024);
+            cut.insert(cut.end(), after.begin(), after.end());
+            CHECK(bend(cut) < 2 * still && run() == CLAP_PROCESS_SLEEP);
+            strike(60, 127, 4410);
+        }
+        // Chords that cut each other off faster than they can fade.
+        for (int round = 0; round < 12; round++)
+        {
+            for (int key = 40; key < 40 + 5 + 3 * round; key++)
+                in.note(key, .7);
+            if (round % 3 == 1)
+                render(20 + round);
+            in.note(-1, 0, -1, 0, CLAP_EVENT_NOTE_CHOKE);
+            in.items.back().note.channel = in.items.back().note.port_index = -1;
+            for (int key = 50; key < 50 + 2 * round; key++)
+                in.note(key, .5);
+            render(round % 2 ? 9 : 300);
+        }
+        in.note(-1, 0, -1, 0, CLAP_EVENT_NOTE_CHOKE);
+        in.items.back().note.channel = in.items.back().note.port_index = -1;
+        render(1024);
+        CHECK(run() == CLAP_PROCESS_SLEEP);
+        // A loop stays a pure tone far above its own pitch: what is left without the tone is 75 dB down.
+        for (int key : {60, 67, 77, 84, 91, 101})
+        {
+            auto x = strike(key, 127, 44100);
+            const double turn = 2 * 3.14159265358979 * 440 * exp2((key - 60) / 12.) / 44100;
+            double c = 0, d = 0, all = 0, rest = 0;
+            const int from = 4410, count = 35280;
+            auto window = [&](int i) { return .5 - .5 * cos(2 * 3.14159265358979 * i / count); };
+            for (int i = 0; i < count; i++)
+            {
+                c += 4. / count * window(i) * x[2 * (from + i)] * cos(turn * i);
+                d += 4. / count * window(i) * x[2 * (from + i)] * sin(turn * i);
+            }
+            for (int i = 0; i < count; i++)
+            {
+                const double y = x[2 * (from + i)], z = y - c * cos(turn * i) - d * sin(turn * i);
+                all += y * y;
+                rest += z * z;
+            }
+            const double noise = 10 * log10(rest / all);
+            printf("loop %+d: noise %.1f dB\n", key - 60, noise);
+            CHECK(noise < -75);
+        }
         // Decibels fall in a straight line: 50 a second, to rest at -20, then 50 a second again.
         load("Fade.sf2");
         auto peak = [](const vector<float>& x, double seconds)

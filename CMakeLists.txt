@@ -9,7 +9,7 @@ include(cmake/sp16plugins.cmake)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/assets.cpp
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/assets.py
-  DEPENDS tools/assets.py art/plate.rgb565 art/title.alpha VERBATIM)
+  DEPENDS tools/assets.py src/bank.h art/plate.rgb565 art/title.alpha VERBATIM)
 sp16plugins_add_plugin(Palette src/plugin_base.cpp src/canvas.cpp src/bank.cpp
   src/flac.c src/sfz.cpp src/soundfont.cpp src/studies.cpp src/engine.cpp src/plugin.cpp src/panel.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/assets.cpp)

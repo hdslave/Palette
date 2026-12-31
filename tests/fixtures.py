@@ -120,6 +120,15 @@ fade=gen(33,-32768)+gen(34,-32768)+gen(35,-32768)+gen(36,1200)+gen(37,200)+gen(3
 pf=chunk('phdr',header('Fade',0,0)+header('EOP',0,1))+chunk('pbag',bag(0,1))+chunk('pmod',bytes(10))+chunk('pgen',gen(41,0)+gen(0,0))
 pf+=chunk('inst',pack('<20sH20sH',b'Fade',0,b'EOI',1))+chunk('ibag',bag(0,9))+chunk('imod',bytes(10))+chunk('igen',fade+gen(0,0))
 (dir/'Fade.sf2').write_bytes(bank(pf+chunk('shdr',sample('Soft',0)+bytes(46))))
+# A stereo recording the way a SoundFont keeps it: two mono samples in two zones, left and right. In the second
+# program one zone has a setting that nobody hears, so that its two stay apart.
+side=gen(33,-32768)+gen(34,-32768)+gen(35,-32768)+gen(36,3600)+gen(37,300)+gen(38,-3600)+gen(8,9000)+gen(54,1)
+twin=gen(17,-500)+side+gen(53,0)+gen(17,500)+side+gen(53,1)
+apart=gen(17,-500)+side+gen(53,0)+gen(17,500)+gen(27,-3600)+side+gen(53,1)
+pt=chunk('phdr',header('Twin',0,0)+header('Apart',1,1)+header('EOP',0,2))+chunk('pbag',bag(0,1,2))+chunk('pmod',bytes(10))
+pt+=chunk('pgen',gen(41,0)+gen(41,1)+gen(0,0))+chunk('inst',pack('<20sH20sH20sH',b'Twin',0,b'Apart',2,b'EOI',4))
+pt+=chunk('ibag',bag(0,10,20,30,41))+chunk('imod',bytes(10))+chunk('igen',twin+apart+gen(0,0))
+(dir/'Twin.sf2').write_bytes(bank(pt+chunk('shdr',sample('Left',0)+sample('Right',4456)+bytes(46))))
 # Two programs on one instrument behind a low filter. Its lines take the velocity off the level and give it to the
 # filter, and the second program adds the usual level back. A line on a pedal and one with no known target do nothing.
 def mod(source,target,amount,scale=0):

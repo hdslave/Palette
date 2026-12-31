@@ -1,5 +1,6 @@
 // See docs/LICENSE.txt
 #include "reader.h"
+#include <tuple>
 namespace palette
 {
 string leaf(const string& p)
@@ -45,10 +46,8 @@ void Bank::reservePCM(int frames, int channels)
 }
 // A half-band stage before the final polyphase interpolator. Only prepare octaves
 // reached by this mapping. The same PCM belongs to every region referencing it.
-static vector<float> octave(const vector<float>& x, bool cyclic)
+static void octave(const float* x, int n, float* y)
 {
-    const int n = int(x.size());
-    vector<float> y((n + 1) / 2);
     // 63-tap Blackman half-band. Symmetry and alternate zeros leave sixteen pairs.
     static constexpr float h[] = {0.317054212815f,    -0.102388378895f,    0.0576399521295f,   -0.0373837887382f,
                                   0.0255210049978f,   -0.0176879812008f,   0.012209014898f,    -0.00828763816735f,
@@ -64,15 +63,53 @@ static vector<float> octave(const vector<float>& x, bool cyclic)
         {
             int d = 2 * k + 1;
             int lo = i - d, hi = i + d;
-            if (lo < 0)
-                lo = cyclic ? lo + n : 0;
-            if (hi >= n)
-                hi = cyclic ? hi - n : n - 1;
-            v += h[k] * (x[lo] + x[hi]);
+            v += h[k] * (x[std::max(lo, 0)] + x[std::min(hi, n - 1)]);
         }
         y[i / 2] = v / scale;
     }
-    return y;
+}
+void Bank::octaves(vector<Level>& levels, size_t count)
+{
+    while (levels.size() < count)
+    {
+        const auto& old = levels.back();
+        const int n = old.frames(), channels = old.right.empty() ? 1 : 2;
+        reservePCM((n + 1) / 2 + 2 * Level::pad, channels);
+        Level next;
+        next.resize((n + 1) / 2, channels == 2);
+        for (int c = 0; c < channels; c++)
+            octave(old.data(c), n, next.data(c));
+        levels.push_back(std::move(next));
+    }
+}
+// Lays out the frames around a loop's seam, or a short loop over and over.
+void Bank::lay(Lap& lap)
+{
+    const auto& all = samples[lap.sample].levels;
+    const int deep = int(all.size()) - 1, length = lap.end - lap.start;
+    // At any octave a window reaches 12 frames and the filters behind it 31 more.
+    const int reach = 64 << deep, least = std::max(512, 128 << deep);
+    lap.whole = length < least;
+    lap.back = lap.whole ? length * ((least + length - 1) / length) : length;
+    lap.enter = (lap.whole ? lap.start : lap.end) - reach;
+    lap.leave = lap.whole ? lap.start + reach + lap.back : lap.end + reach;
+    lap.base = ((lap.enter - reach) >> deep) * (1 << deep);
+    const int n = lap.leave + reach - lap.base, channels = all[0].right.empty() ? 1 : 2;
+    reservePCM(n + 2 * Level::pad, channels);
+    Level level;
+    level.resize(n, channels == 2);
+    for (int c = 0; c < channels; c++)
+    {
+        const float* from = all[0].data(c);
+        float* to = level.data(c);
+        for (int i = std::max(0, -lap.base); i < n; i++)
+        {
+            const int t = lap.base + i;
+            to[i] = from[t < lap.end ? t : lap.start + (t - lap.start) % length];
+        }
+    }
+    lap.levels.push_back(std::move(level));
+    octaves(lap.levels, all.size());
 }
 // Regions that can answer the same note count their notes together. A melody then moves through the
 // takes of an instrument from key to key, and a kick and a snare each go through their own.
@@ -114,35 +151,18 @@ void Bank::prepare(double rate)
 {
     check(!regions.empty(), "No playable regions");
     check(regions.size() <= maxRegions, "Over 4096 regions");
-    vector<bool> cyclic(samples.size(), true);
     vector<double> speeds(samples.size(), 0);
     for (size_t i = 0; i < regions.size(); i++)
     {
         auto& r = regions[i];
         auto& s = samples.at(r.sample);
-        int n = int(s.levels[0].left.size());
+        int n = s.levels[0].frames();
         if (!r.end)
             r.end = n;
         check(r.offset >= 0 && r.offset < r.end && r.end <= n, "Invalid sample range");
         if (r.loop >= Sustain)
             check(r.loopStart >= 0 && r.loopEnd > r.loopStart && r.loopEnd <= r.end && r.offset < r.loopEnd,
                   "Invalid loop");
-        if (r.loop >= Sustain)
-        {
-            const auto& pcm = s.levels.front();
-            const int channels = pcm.right.empty() ? 1 : 2;
-            reservePCM(taps * 2, channels);
-            r.seam.resize(taps * 2 * channels);
-            int length = r.loopEnd - r.loopStart;
-            for (int j = 0; j < 2 * taps; ++j)
-            {
-                int t = (j - taps) % length;
-                int src = (t < 0 ? r.loopEnd : r.loopStart) + t;
-                r.seam[j] = pcm.left[src];
-                if (channels == 2)
-                    r.seam[2 * taps + j] = pcm.right[src];
-            }
-        }
         r.filterWidth = 1.4142136f * gain(-r.resonance);
         check(r.lo >= 0 && r.hi <= 127 && r.hi >= r.lo && r.lv >= 0 && r.hv <= 127 && r.hv >= r.lv, "Invalid mapping");
         for (int k = r.lo; k <= r.hi; k++)
@@ -150,8 +170,6 @@ void Bank::prepare(double rate)
             check(keys[k].size() < 256, "Over 256 zones on a key");
             keys[k].push_back((unsigned short)i);
         }
-        if (r.loop < Sustain || r.loopStart || r.loopEnd != n)
-            cyclic[r.sample] = false;
         int top = r.fixed >= 0 ? r.fixed : (r.keytrack >= 0 ? r.hi : r.lo);
         float up = 300;
         for (const auto& env : r.env)
@@ -169,29 +187,25 @@ void Bank::prepare(double rate)
     takeTurns();
     for (size_t i = 0; i < samples.size(); i++)
     {
-        auto& levels = samples[i].levels;
-        for (double ratio = speeds[i]; ratio > 2 && levels.size() < 9 && levels.back().left.size() >= 64; ratio *= .5)
-        {
-            const auto& old = levels.back();
-            reservePCM((old.left.size() + 1) / 2, old.right.empty() ? 1 : 2);
-            Level next;
-            next.left = octave(old.left, cyclic[i]);
-            if (!old.right.empty())
-                next.right = octave(old.right, cyclic[i]);
-            levels.push_back(std::move(next));
-        }
-        for (auto& level : levels)
-        {
-            if (level.left.size() < taps)
-                continue;
-            const int channels = level.right.empty() ? 1 : 2;
-            reservePCM(Level::prefixFrames, channels);
-            level.prefix.resize(Level::prefixFrames * channels);
-            std::copy_n(level.left.data(), taps, level.prefix.data() + 11);
-            if (channels == 2)
-                std::copy_n(level.right.data(), taps, level.prefix.data() + Level::prefixFrames + 11);
-        }
+        size_t count = 1;
+        for (double ratio = speeds[i]; ratio > 2 && count < 9; ratio *= .5)
+            count++;
+        octaves(samples[i].levels, count);
     }
+    std::map<std::tuple<int, int, int>, int> known;
+    for (auto& r : regions)
+        if (r.loop >= Sustain)
+        {
+            auto entry = known.emplace(std::make_tuple(r.sample, r.loopStart, r.loopEnd), int(laps.size()));
+            r.lap = entry.first->second;
+            if (!entry.second)
+                continue;
+            laps.emplace_back();
+            laps.back().sample = r.sample;
+            laps.back().start = r.loopStart;
+            laps.back().end = r.loopEnd;
+            lay(laps.back());
+        }
 }
 std::unique_ptr<Bank> load(const string& path, int index, double rate, int step)
 {
@@ -240,12 +254,12 @@ void builtIn(Bank& b, int index)
         Sample s;
         Level l;
         b.reservePCM(n, 1);
-        l.left.resize(n);
+        l.resize(n, false);
         for (int h = 1; h <= 9 && h * hz < 15500; h++)
         {
             double phase = h * h * .61;
             for (int i = 0; i < n; i++)
-                l.left[i] += .465f * partials[index][h - 1] * std::sin(phase + 6.283185307179586 * i * count * h / n);
+                l.data()[i] += .465f * partials[index][h - 1] * std::sin(phase + 6.283185307179586 * i * count * h / n);
         }
         s.levels.push_back(std::move(l));
         Region r;

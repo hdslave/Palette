@@ -105,6 +105,92 @@ float seconds(int tc)
 {
     return tc <= -32768 ? 0.f : std::exp2(std::clamp(tc, -12000, 8000) / 1200.f);
 }
+// A range of the file's samples that some region plays.
+struct Cut
+{
+    int first, frames, rate;
+    // Where the right channel begins, or -1 for a mono sample.
+    int right = -1;
+};
+// Whether two regions differ in nothing but the sample and the side they play on, all the way out.
+bool sides(const Region& a, const Region& b)
+{
+    if (a.pan * b.pan != -1 || a.sample == b.sample || a.modulators.size() != b.modulators.size())
+        return false;
+    auto range = [](const Region& r)
+    {
+        return std::tie(r.lo, r.hi, r.lv, r.hv, r.root, r.fixed, r.velocity, r.offset, r.end, r.loop, r.loopStart,
+                        r.loopEnd, r.group, r.offBy, r.keytrack, r.veltrack, r.filter);
+    };
+    if (range(a) != range(b))
+        return false;
+    for (size_t i = 0; i < a.modulators.size(); i++)
+    {
+        const auto &m = a.modulators[i], &n = b.modulators[i];
+        // A line that moves the two sides moves them apart.
+        if (m.target == 17 || std::tie(m.source, m.scale, m.target, m.absolute, m.amount) !=
+                                  std::tie(n.source, n.scale, n.target, n.absolute, n.amount))
+            return false;
+    }
+    Tones x = a, y = b;
+    x.pan = y.pan = 0;
+    static_assert(sizeof(Tones) % sizeof(float) == 0 && std::is_trivially_copyable_v<Tones>);
+    return !memcmp(&x, &y, sizeof(x));
+}
+// A SoundFont keeps a stereo recording as two mono ones, each with a region of its own. Such a pair becomes
+// one region with a stereo sample: the same sound from one voice instead of two.
+void joinSides(vector<Region>& regions, vector<Cut>& cuts)
+{
+    vector<int> mate(regions.size(), -1);
+    for (size_t i = 0; i < regions.size(); i++)
+        for (size_t j = i + 1; j < regions.size() && mate[i] < 0; j++)
+            if (mate[j] < 0 && regions[i].lo == regions[j].lo && sides(regions[i], regions[j]))
+            {
+                mate[i] = int(j);
+                mate[j] = int(i);
+            }
+    // Only where both samples belong together wherever they play. Another copy could take more memory.
+    constexpr int unseen = -2, mixed = -1;
+    vector<int> other(cuts.size(), unseen);
+    vector<float> side(cuts.size(), 0);
+    for (size_t i = 0; i < regions.size(); i++)
+    {
+        const Region& r = regions[i];
+        const int o = mate[i] < 0 ? mixed : regions[mate[i]].sample;
+        if (other[r.sample] == unseen)
+        {
+            other[r.sample] = o;
+            side[r.sample] = r.pan;
+        }
+        else if (other[r.sample] != o || side[r.sample] != r.pan)
+            other[r.sample] = mixed;
+    }
+    auto joined = [&](int c)
+    { return other[c] >= 0 && other[other[c]] == c && cuts[c].rate == cuts[other[c]].rate; };
+    vector<Region> kept;
+    vector<Cut> used;
+    vector<int> place(cuts.size(), -1);
+    for (const auto& region : regions)
+    {
+        const int c = region.sample;
+        const bool both = joined(c);
+        if (both && region.pan > 0)
+            continue;
+        if (place[c] < 0)
+        {
+            place[c] = int(used.size());
+            used.push_back(cuts[c]);
+            if (both)
+                used.back().right = cuts[other[c]].first;
+        }
+        kept.push_back(region);
+        kept.back().sample = place[c];
+        if (both)
+            kept.back().pan = 0;
+    }
+    regions.swap(kept);
+    cuts.swap(used);
+}
 } // namespace
 
 void soundFont(Bank& b, File& file, int index, int step, double rate)
@@ -156,10 +242,6 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
     auto program = [&]
     {
         // Keep only PCM ranges referenced by this preset. Shared samples are read once.
-        struct Cut
-        {
-            int first, frames, rate;
-        };
         vector<Cut> cuts;
         std::map<std::tuple<int, int, int>, int> known;
         const int plane = int(hi.len / 2);
@@ -210,10 +292,7 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             auto entry = known.emplace(std::make_tuple(int(first), int(last), rate), int(cuts.size()));
             r.sample = entry.first->second;
             if (entry.second)
-            {
                 cuts.push_back({int(first), r.end, rate});
-                b.reservePCM(r.end, 1);
-            }
             r.root = z.get(58, -1);
             if (r.root < 0 || r.root > 127)
                 r.root = h[40] < 128 ? h[40] : 60;
@@ -320,21 +399,29 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             },
             budget);
         check(!b.regions.empty() || why.empty(), why.c_str());
+        joinSides(b.regions, cuts);
+        for (const auto& cut : cuts)
+            b.reservePCM(cut.frames, cut.right < 0 ? 1 : 2);
         Bytes words(16384), extra(8192);
         for (const auto& cut : cuts)
         {
             Sample s;
             s.rate = cut.rate;
             Level l;
-            l.left.resize(cut.frames);
-            for (int i = 0; i < cut.frames; i += 8192)
+            l.resize(cut.frames, cut.right >= 0);
+            for (int channel = 0; channel < (cut.right < 0 ? 1 : 2); channel++)
             {
-                int m = std::min(8192, cut.frames - i);
-                file.read(hi.pos + 2 * (cut.first + i), words.data(), 2 * m);
-                if (low.len)
-                    file.read(low.pos + cut.first + i, extra.data(), m);
-                for (int j = 0; j < m; j++)
-                    l.left[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+                float* to = l.data(channel);
+                const int first = channel ? cut.right : cut.first;
+                for (int i = 0; i < cut.frames; i += 8192)
+                {
+                    int m = std::min(8192, cut.frames - i);
+                    file.read(hi.pos + 2 * (first + i), words.data(), 2 * m);
+                    if (low.len)
+                        file.read(low.pos + first + i, extra.data(), m);
+                    for (int j = 0; j < m; j++)
+                        to[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+                }
             }
             s.levels.push_back(std::move(l));
             b.samples.push_back(std::move(s));
@@ -360,6 +447,7 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
         check(step && tries < std::min(count, 64) && spent < maxPCM, problem.c_str());
         b.samples.clear();
         b.regions.clear();
+        b.laps.clear();
         for (auto& key : b.keys)
             key.clear();
         b.bytes = 0;
