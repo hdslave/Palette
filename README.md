@@ -2,6 +2,10 @@
 
 A stereo CLAP instrument for [DriftOS](https://github.com/hdslave/DriftOS) on the TORAIZ SP-16. Open an SF2 program, an SFZ mapping or a built-in Study. Choose a paint to change the articulation, or assign paints to a repeating sequence of up to eight onsets.
 
+https://github.com/user-attachments/assets/2764c15f-0444-4669-b6fd-e37b78118c86
+
+Every instrument in the film’s song is Palette. The machine is a 3D model, and its screens were recorded from DriftOS in emulation.
+
 ![Palette sound gallery](docs/studio.png)
 
 Download the SP-16 ZIP from [Releases](https://github.com/hdslave/Palette/releases). [Read the field guide](docs/README.md) for controls, installation, supported mappings and memory limits.
