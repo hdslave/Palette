@@ -400,18 +400,21 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             budget);
         check(!b.regions.empty() || why.empty(), why.c_str());
         joinSides(b.regions, cuts);
+        // Better to know now that a program is too big than after reading most of it.
+        size_t all = 0;
         for (const auto& cut : cuts)
-            b.reservePCM(cut.frames, cut.right < 0 ? 1 : 2);
+            all += size_t(cut.frames) * (cut.right < 0 ? 1 : 2);
+        if (all > maxPCM / sizeof(int16_t))
+            throw Full();
+        b.tight = low.len && all > maxPCM / sizeof(float);
         Bytes words(16384), extra(8192);
         for (const auto& cut : cuts)
         {
             Sample s;
             s.rate = cut.rate;
-            Level l;
-            l.resize(cut.frames, cut.right >= 0);
-            for (int channel = 0; channel < (cut.right < 0 ? 1 : 2); channel++)
+            Level l = b.room(cut.frames, cut.right < 0 ? 1 : 2, low.len);
+            for (int channel = 0; channel < l.channels; channel++)
             {
-                float* to = l.data(channel);
                 const int first = channel ? cut.right : cut.first;
                 for (int i = 0; i < cut.frames; i += 8192)
                 {
@@ -420,10 +423,13 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
                     if (low.len)
                         file.read(low.pos + first + i, extra.data(), m);
                     for (int j = 0; j < m; j++)
-                        to[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+                        if (low.len)
+                            l.wide(channel)[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+                        else
+                            l.word(channel)[i + j] = int16_t(s16(&words[2 * j]));
                 }
             }
-            s.levels.push_back(std::move(l));
+            b.keep(s.levels, std::move(l));
             b.samples.push_back(std::move(s));
         }
     };
@@ -451,6 +457,7 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
         for (auto& key : b.keys)
             key.clear();
         b.bytes = 0;
+        b.tight = false;
         b.lost = 0;
         index = (index + step + count) % count;
     }

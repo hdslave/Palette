@@ -19,19 +19,33 @@ enum Loop
     Sustain,
     Continuous
 };
+// Frames in 16 bits each, as most recordings come, or in floats.
 struct Level
 {
     // Silence before and after the frames, so that a window near either end is a read like any other.
-    static constexpr int pad = 16;
-    vector<float> left, right;
-    int frames() const { return int(left.size()) - 2 * pad; }
-    void resize(int frames, bool stereo)
+    static constexpr int pad = 20;
+    vector<int16_t> words[2];
+    vector<float> floats[2];
+    int count = 0, channels = 0;
+    // What a one in the 16 bits stands for. 0 for floats.
+    float unit = 0;
+    int frames() const { return count; }
+    void resize(int frames, int sides, float value)
     {
-        left.resize(frames + 2 * pad);
-        right.resize(stereo ? frames + 2 * pad : 0);
+        count = frames;
+        channels = sides;
+        unit = value;
+        for (int c = 0; c < channels; c++)
+            unit ? words[c].resize(frames + 2 * pad) : floats[c].resize(frames + 2 * pad);
     }
-    float* data(int channel = 0) { return (channel ? right : left).data() + pad; }
-    const float* data(int channel = 0) const { return (channel ? right : left).data() + pad; }
+    size_t bytes() const { return size_t(count) * channels * (unit ? sizeof(int16_t) : sizeof(float)); }
+    int16_t* word(int channel) { return words[channel].data() + pad; }
+    const int16_t* word(int channel) const { return words[channel].data() + pad; }
+    float* wide(int channel) { return floats[channel].data() + pad; }
+    const float* wide(int channel) const { return floats[channel].data() + pad; }
+    float at(int channel, int frame) const { return unit ? word(channel)[frame] * unit : wide(channel)[frame]; }
+    // Moves floats to 16 bits that reach just as far as the loudest of them.
+    void pack();
 };
 struct Sample
 {
@@ -46,6 +60,8 @@ struct Sample
 struct Lap
 {
     int sample = 0, start = 0, end = 0;
+    // So many frames at the end of the loop turn into the ones that lead up to its start.
+    int cross = 0;
     // A voice that gets to `enter` reads here, and at `leave` it goes back this many frames. A short loop
     // is laid out several times over and the voice stays with it. A long one only has its seam here.
     int base = 0, enter = 0, leave = 0, back = 0;
@@ -98,12 +114,17 @@ struct Modulator
 struct Region : Tones
 {
     int sample = 0, lo = 0, hi = 127, lv = 0, hv = 127, root = 60, fixed = -1, velocity = -1;
-    int offset = 0, end = 0, loopStart = 0, loopEnd = 0;
+    int offset = 0, end = 0, loopStart = 0, loopEnd = 0, cross = 0;
     Loop loop = Dry;
     // Plays on every round-th of the notes that its set counts.
     int group = 0, offBy = 0, round = 1, position = 1, set = 0;
     int fadeInLo = 0, fadeInHi = 0, fadeOutLo = 127, fadeOutHi = 127;
     float keytrack = 100, veltrack = 1;
+    // The level by velocity, if the file draws a curve of its own, and what each key adds to it in dB.
+    int curve = -1, levelCenter = 60;
+    float levelKey = 0;
+    // How long it takes to end when another group cuts it off. Less than 0 is its own release.
+    float offTime = .004f;
     Filter filter = Open;
     // What a full velocity and each key add to the cutoff, in cents.
     float filterVelocity = 0, filterKey = 0;
@@ -140,12 +161,17 @@ struct Bank
     std::array<vector<unsigned short>, 128> keys;
     vector<Patch> patches;
     vector<Switches> switches;
+    vector<std::array<float, 128>> curves;
     // How many sets of regions take turns.
     int sets = 0;
     // Opcodes nobody here follows, and zones, regions or samples that had to be left out.
     int selected = 0, skipped = 0, lost = 0;
     size_t bytes = 0;
-    void reservePCM(int frames, int channels);
+    // Set when only 16 bits a frame leave room for everything.
+    bool tight = false;
+    // Room for the frames of a recording that has 16 bits or a finer one, which `keep` then takes in.
+    Level room(int frames, int channels, bool fine);
+    void keep(vector<Level>& levels, Level level);
     void prepare(double rate);
     void octaves(vector<Level>& levels, size_t count);
     void lay(Lap& lap);

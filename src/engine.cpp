@@ -70,12 +70,30 @@ void aim(Voice& v)
 {
     const auto& level = (v.round ? v.lap->levels : v.sample->levels)[v.level];
     const int base = v.round ? v.lap->base >> v.level : 0;
-    v.l = level.data(0) - base;
-    v.r = level.right.empty() ? nullptr : level.data(1) - base;
+    v.unit = level.unit;
+    for (int c = 0; c < level.channels; c++)
+        if (v.unit)
+            v.words[c] = level.word(c) - base;
+        else
+            v.wide[c] = level.wide(c) - base;
     v.stop = !v.round     ? one * (v.looping ? v.lap->enter : v.region->end)
              : v.looping ? one * v.lap->leave
                          : v.quit;
     v.direct = v.even && !(v.phase & ((one << v.level) - 1));
+}
+// One frame of a voice.
+inline float look(const Voice& v, int side, int64_t place, const float (*table)[taps])
+{
+    const int first = int(place >> 32);
+    if (v.direct)
+        return v.unit ? v.words[side][first] * v.unit : v.wide[side][first];
+    if (!v.unit)
+        return read(v.wide[side], place, table);
+    float x[taps];
+    const int16_t* from = v.words[side] + first - (taps / 2 - 1);
+    for (int i = 0; i < taps; i++)
+        x[i] = from[i] * v.unit;
+    return read(x + taps / 2 - 1, uint32_t(place), table);
 }
 // The voice has come to the end of what it reads: go round the loop, or say that the sample is over.
 bool around(Voice& v)
@@ -314,11 +332,13 @@ void Engine::unloop(Voice& v)
     if (v.round)
     {
         const int past = int(v.phase >> 32) - v.lap->start, length = v.lap->end - v.lap->start;
-        const int clear = std::min((v.level ? 43 : 12) << v.level, length - 1);
-        if (past < length)
+        const int clear = std::min((v.level ? 43 : 12) << v.level, length - 1), at = past < length ? past : past % length;
+        if (at >= length - v.lap->cross - clear)
+            v.quit = v.phase + one * (length - at + clear);
+        else if (past < length)
             v.round = false;
         else
-            v.quit = v.phase + one * std::max(0, clear - past % length);
+            v.quit = v.phase + one * std::max(0, clear - at);
     }
     aim(v);
     around(v);
@@ -441,7 +461,7 @@ void Engine::expression(Voice& v)
     float d = std::clamp(v.shade + param[Tone] * .01f + .55f * f, 0.f, 1.f);
     v.cutTarget = d == 1 ? 1 : 1 - exponential(-6.2831853 / rate * 180 * raise(6.8 * d));
     float pan = std::clamp(v.pan + v.exprPan, -1.f, 1.f);
-    bool stereo = !v.sample->levels[0].right.empty();
+    bool stereo = v.sample->levels[0].channels == 2;
     v.left = v.amp * std::sqrt(stereo ? std::min(1.f, 1 - pan) : .5f - .5f * pan);
     v.right = v.amp * std::sqrt(stereo ? std::min(1.f, 1 + pan) : .5f + .5f * pan);
     loudness(v);
@@ -453,12 +473,13 @@ void Engine::stop(int i)
     if (--active > i)
         voice[i] = voice[active];
 }
-// The key goes up, or the pedal under a key that already did.
-void Engine::release(int i)
+// The key goes up, or the pedal under a key that already did. A sample that plays to its end anyway
+// needs more of a reason.
+void Engine::release(int i, bool always)
 {
     auto& v = voice[i];
     v.held = false;
-    if (v.region->loop == Once || v.stage >= ReleaseLevel)
+    if ((v.region->loop == Once && !always) || v.stage >= ReleaseLevel)
         return;
     if (v.delay || v.env == 0)
     {
@@ -747,7 +768,17 @@ void Engine::note(const clap_event_note_t& e)
         if (r.group)
             for (int j = active - 1; j >= 0; j--)
                 if (voice[j].region->offBy == r.group && voice[j].serial != strike)
-                    cut(j);
+                {
+                    const float seconds = voice[j].region->offTime;
+                    if (seconds >= 0 && seconds <= .01f)
+                    {
+                        cut(j, seconds);
+                        continue;
+                    }
+                    if (seconds > 0)
+                        voice[j].releaseMul = exponential(-9.21034 / (seconds * rate));
+                    release(j, true);
+                }
         makeRoom();
         auto& v = voice[active++];
         v = {};
@@ -767,8 +798,12 @@ void Engine::note(const clap_event_note_t& e)
         v.lap = r.lap >= 0 ? &bank->laps[r.lap] : nullptr;
         float a = own.attack + param[Attack] * .001f, offset = param[Start] * .001f;
         float u = hit / 127.f;
-        v.amp = own.gain * std::sqrt(fade) *
-                (1 - std::abs(r.veltrack) + std::abs(r.veltrack) * (r.veltrack >= 0 ? u * u : (1 - u) * (1 - u)));
+        float loud = r.veltrack >= 0 ? u * u : (1 - u) * (1 - u);
+        if (r.curve >= 0)
+            loud = r.veltrack >= 0 ? bank->curves[r.curve][hit] : 1 - bank->curves[r.curve][hit];
+        v.amp = own.gain * std::sqrt(fade) * (1 - std::abs(r.veltrack) + std::abs(r.veltrack) * loud);
+        if (r.levelKey != 0)
+            v.amp *= db(std::clamp(r.levelKey * (v.played - r.levelCenter), -144.f, 24.f));
         v.shade = -(1 - u) * .01f * param[Velocity];
         v.pan = own.pan;
         v.life = INT32_MAX;
@@ -1079,23 +1114,78 @@ void sweep(const float* l, const float* r, int64_t place, int64_t step, const fl
     }
 }
 #endif
+// Frames in 16 bits as the numbers they stand for. It works in eights, on past the last one.
+inline void widen(const int16_t* x, float unit, float* to, int n)
+{
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    for (int i = 0; i < n; i += 8)
+    {
+        const int16x8_t y = vld1q_s16(x + i);
+        vst1q_f32(to + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y))), unit));
+        vst1q_f32(to + i + 4, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y))), unit));
+    }
+#else
+    for (int i = 0; i < n; i++)
+        to[i] = x[i] * unit;
+#endif
+}
 // The next frames of a voice, none of them past the end of what it reads.
 template <bool Stereo> [[gnu::noinline]] void gather(Voice& v, float* a, float* b, int n)
 {
-    const int64_t place = v.phase >> v.level, step = (v.reverse ? -v.step : v.step) >> v.level;
+    const int64_t step = (v.reverse ? -v.step : v.step) >> v.level;
+    int64_t place = v.phase >> v.level;
+    v.phase += v.reverse ? -(n * v.step) : n * v.step;
+    const auto table = kernels[v.band];
     if (v.direct)
     {
         const int first = int(place >> 32), way = v.reverse ? -1 : 1;
-        for (int i = 0; i < n; i++)
+        auto copy = [&](int side, float* to)
         {
-            a[i] = v.l[first + i * way];
-            if constexpr (Stereo)
-                b[i] = v.r[first + i * way];
-        }
+            if (v.unit && !v.reverse)
+                widen(v.words[side] + first, v.unit, to, n);
+            else if (v.unit)
+                for (int i = 0; i < n; i++)
+                    to[i] = v.words[side][first - i] * v.unit;
+            else
+                for (int i = 0; i < n; i++)
+                    to[i] = v.wide[side][first + i * way];
+        };
+        copy(0, a);
+        if constexpr (Stereo)
+            copy(1, b);
+        return;
     }
-    else
-        sweep<Stereo>(v.l, v.r, place, step, kernels[v.band], a, b, n);
-    v.phase += v.reverse ? -(n * v.step) : n * v.step;
+    if (!v.unit)
+    {
+        sweep<Stereo>(v.wide[0], v.wide[1], place, step, table, a, b, n);
+        return;
+    }
+    // Every frame that the windows of some places need, once. Even far above its pitch a voice reads
+    // two frames a step at most. Only a bend that nobody expected goes faster.
+    constexpr int room = 2 * longest;
+    alignas(16) float x[room + taps], y[Stereo ? room + taps : 1];
+    for (int i = 0, m; i < n; i += m, place += m * step)
+    {
+        m = n - i;
+        const int64_t far = std::abs(step);
+        if (m * far > room * one)
+            m = int(room * one / far) & ~3;
+        if (!m)
+        {
+            a[i] = look(v, 0, place, table);
+            if constexpr (Stereo)
+                b[i] = look(v, 1, place, table);
+            m = 1;
+            continue;
+        }
+        const int first = int((step < 0 ? place + (m - 1) * step : place) >> 32);
+        const int size = int((step < 0 ? place : place + (m - 1) * step) >> 32) - first + taps;
+        widen(v.words[0] + first - (taps / 2 - 1), v.unit, x, size);
+        if constexpr (Stereo)
+            widen(v.words[1] + first - (taps / 2 - 1), v.unit, y, size);
+        sweep<Stereo>(x + taps / 2 - 1, y + (Stereo ? taps / 2 - 1 : 0), place - int64_t(first) * one, step, table,
+                      a + i, b + i, m);
+    }
 }
 // Frames of a note that holds still.
 template <bool Stereo> [[gnu::noinline]] void hold(Voice& v, float* left, float* right, int n)
@@ -1287,9 +1377,9 @@ template <bool Stereo> [[gnu::noinline]] bool walk(Voice& v, float* left, float*
     for (int i = start; i < n; i++)
     {
         const int64_t place = v.phase >> v.level;
-        float a = v.direct ? v.l[place >> 32] : read(v.l, place, table), b = 0;
+        float a = look(v, 0, place, table), b = 0;
         if constexpr (Stereo)
-            b = v.direct ? v.r[place >> 32] : read(v.r, place, table);
+            b = look(v, 1, place, table);
         if (v.stage == Rise)
             v.env += v.attackInc;
         else if (v.stage == Decay)
@@ -1438,7 +1528,7 @@ void Engine::render(float* l, float* r, int n)
     for (int i = 0; i < active; i++)
     {
         auto& v = voice[i];
-        const bool stereo = !v.sample->levels.front().right.empty();
+        const bool stereo = v.sample->levels[0].channels == 2;
         bool keep = true;
         int at = 0;
         for (int m; at < n && keep; at += m)

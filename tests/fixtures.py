@@ -82,6 +82,34 @@ wave('Crest.wav',tone(75,147+2646)[147:],bits=16)
 # Notes that die away behind a filter that stays where it is, as most programs of a SoundFont do.
 (dir/'Decay.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409 cutoff=3000 '
     'ampeg_decay=4 ampeg_sustain=5 ampeg_release=2')
+# A kit whose files name their samples by places on the computer it was made on, with the folders that came along.
+# A sample that only shares its name with one further out is not in the kit.
+(dir/'Kit/Keys').mkdir(parents=True,exist_ok=True);(dir/'Kit/Shots/Piano').mkdir(parents=True,exist_ok=True)
+(dir/'Kit/Shots/Piano/A4.wav').write_bytes((dir/'Pure.wav').read_bytes())
+once=' loop_mode=loop_continuous loop_start=0 loop_end=4409'
+(dir/'Kit/Keys/Moved.sfz').write_text('<region> sample=..\\..\\Volumes\\Disk\\Kits\\Shots\\Piano\\A4.wav'+once)
+(dir/'Kit/Keys/Drive.sfz').write_text('<region> sample=C:\\Kits\\Shots\\Piano\\A4.wav'+once)
+(dir/'Kit/Keys/Folder.sfz').write_text('<control> default_path=../Shots/Piano\n<region> sample=A4.wav'+once)
+(dir/'Kit/Keys/Stray.sfz').write_text('<region> sample=Kits/Pure.wav')
+# A loop that does not meet its own start, as it is and with a crossfade over the seam. Then one so short that all
+# of it is a crossfade.
+seam='<region> sample=Pure.wav loop_mode=loop_sustain ampeg_release=1 loop_start=1500 loop_end=3830'
+(dir/'Seam.sfz').write_text(seam);(dir/'Cross.sfz').write_text(seam+' loop_crossfade=0.02')
+(dir/'Brief.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_sustain ampeg_release=1 loop_start=1500 loop_end=1659 loop_crossfade=1')
+(dir/'Curve.sfz').write_text('<region> sample=Pure.wav'+once+' amp_velcurve_64=0.25 amp_velcurve_100=1 amp_keytrack=-1 amp_keycenter=60')
+# What ends a note that another group cuts off: nothing but a short fade, its own release, or a time of its own.
+end='<region> key=61 group=2 sample=Pure.wav volume=-120\n<region> key=60 group=1 off_by=2 loop_mode=one_shot ampeg_release=0.2 sample=Big.wav '
+(dir/'Fast.sfz').write_text(end);(dir/'Normal.sfz').write_text(end+'off_mode=normal')
+(dir/'Time.sfz').write_text(end+'off_time=0.4 off_mode=time')
+# A fine recording that only fits in 16 bits a frame, and one that does not fit at all.
+def long(name,data,count,bits):
+    head=pack('<HHIIHH',1,1,44100,44100*bits//8,bits//8,bits)
+    with open(dir/name,'wb') as f:
+        f.write(b'RIFF'+pack('<I',36+count)+b'WAVE'+chunk('fmt ',head)+b'data'+pack('<I',count)+data);f.truncate(44+count)
+fine=b''.join(int(x*(1<<23)).to_bytes(3,'little',signed=True) for x in tone(440))*3000
+long('Big.wav',fine,len(fine),24);long('Huge.wav',b'',54_000_000,16)
+wave('Fine.wav',tone(440));(dir/'Fine.sfz').write_text('<region> sample=Fine.wav')
+(dir/'Big.sfz').write_text('<region> sample=Big.wav key=60');(dir/'Huge.sfz').write_text('<region> sample=Huge.wav')
 streamed=bytearray((dir/'Pure.wav').read_bytes());streamed[4:8]=b'\xff'*4
 (dir/'Streamed.wav').write_bytes(streamed+b'\0\0\0')
 (dir/'Streamed.sfz').write_text('<region> sample=Streamed.wav loop_mode=loop_continuous loop_start=0 loop_end=4409')

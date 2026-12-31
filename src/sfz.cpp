@@ -20,21 +20,24 @@ Sample flac(Bank& bank, const string& path)
     Sample s;
     s.rate = f->sampleRate;
     int n = int(f->totalPCMFrameCount), nc = f->channels;
-    bank.reservePCM(n, nc);
-    Level l;
-    l.resize(n, nc == 2);
-    vector<float> buf(4096 * nc);
+    const bool fine = f->bitsPerSample > 16;
+    Level l = bank.room(n, nc, fine);
+    vector<float> floats(fine ? 4096 * nc : 0);
+    vector<int16_t> words(fine ? 0 : 4096 * nc);
     for (int i = 0; i < n; i += 4096)
     {
-        unsigned count = std::min(4096, n - i);
-        check(drflac_read_pcm_frames_f32(f.get(), count, buf.data()) == count, "Short FLAC read");
-        for (unsigned j = 0; j < count; j++)
-        {
-            for (int c = 0; c < nc; c++)
-                l.data(c)[i + j] = buf[j * nc + c];
-        }
+        const unsigned count = std::min(4096, n - i);
+        check((fine ? drflac_read_pcm_frames_f32(f.get(), count, floats.data())
+                    : drflac_read_pcm_frames_s16(f.get(), count, words.data())) == count,
+              "Short FLAC read");
+        for (int c = 0; c < nc; c++)
+            for (unsigned j = 0; j < count; j++)
+                if (fine)
+                    l.wide(c)[i + j] = floats[j * nc + c];
+                else
+                    l.word(c)[i + j] = words[j * nc + c];
     }
-    s.levels.push_back(std::move(l));
+    bank.keep(s.levels, std::move(l));
     return s;
 }
 Sample wave(Bank& b, const string& path)
@@ -60,7 +63,7 @@ Sample wave(Bank& b, const string& path)
               (nc == 1 || nc == 2) && stride == nc * bits / 8 && rate >= 400 && rate <= 384000,
           "Unsupported WAV");
     int n = int(pcm.len / stride);
-    b.reservePCM(n, nc);
+    Level l = b.room(n, nc, bits > 16);
     Sample s;
     s.rate = rate;
     if (smpl.len >= 36)
@@ -80,35 +83,33 @@ Sample wave(Bank& b, const string& path)
             s.end = std::min(int(u32(h + 48)) + 1, n);
         }
     }
-    Level l;
-    l.resize(n, nc == 2);
     Bytes bytes(4096 * stride);
     for (int i = 0; i < n; i += 4096)
     {
         int m = std::min(4096, n - i);
         f.read(pcm.pos + i * stride, bytes.data(), m * stride);
-        auto p = bytes.data();
-        for (int j = 0; j < m; j++)
-            for (int c = 0; c < nc; c++, p += bits / 8)
-            {
-                float x;
-                if (code == 3)
+        for (int c = 0; c < nc; c++)
+        {
+            auto p = bytes.data() + c * bits / 8;
+            for (int j = i; j < i + m; j++, p += stride)
+                if (bits == 8)
+                    l.word(c)[j] = int16_t((*p - 128) * 256);
+                else if (bits == 16)
+                    l.word(c)[j] = int16_t(s16(p));
+                else if (bits == 24)
+                    l.wide(c)[j] = (s16(p + 1) * 256 + p[0]) * (1.f / 8388608);
+                else if (code == 1)
+                    l.wide(c)[j] = int32_t(u32(p)) * (1.f / 2147483648.f);
+                else
                 {
+                    float x;
                     std::memcpy(&x, p, 4);
                     check(std::isfinite(x) && std::abs(x) <= 16, "Invalid float WAV");
+                    l.wide(c)[j] = x;
                 }
-                else if (bits == 8)
-                    x = (*p - 128) * (1.f / 128);
-                else if (bits == 16)
-                    x = s16(p) * (1.f / 32768);
-                else if (bits == 24)
-                    x = (s16(p + 1) * 256 + p[0]) * (1.f / 8388608);
-                else
-                    x = int32_t(u32(p)) * (1.f / 2147483648.f);
-                l.data(c)[i + j] = x;
-            }
+        }
     }
-    s.levels.push_back(std::move(l));
+    b.keep(s.levels, std::move(l));
     return s;
 }
 
@@ -191,9 +192,16 @@ struct Zone
     string sample;
     int mode = -1, swLo = 0, swHi = 127, swFirst = -1;
     // Levels and tunings that the enclosing headers add to the region's own.
-    float volume = 0, amplitude = 1, transpose = 0, fine = 0, wait = 0;
+    float volume = 0, amplitude = 1, transpose = 0, fine = 0, wait = 0, cross = 0, offTime = .006f;
+    enum
+    {
+        Fast,
+        Normal,
+        Time
+    } off = Fast;
     std::array<float, Origins> moreVolume{}, moreAmplitude{{1, 1, 1}}, moreFine{};
     std::map<int, std::pair<float, float>> conditions;
+    std::map<int, float> curve;
     float cutoff = 0;
     Filter filter = LowPass;
     bool rootFromSample = false, everyKey = true;
@@ -204,6 +212,7 @@ struct Parser
     Bank& b;
     string base, root, prefix, why;
     std::map<string, int> ids;
+    std::map<string, string> places;
     std::map<string, string> defines;
     std::map<int, float> controllers{{7, 100}, {10, 64}, {11, 127}};
     size_t total = 0, opcodes = 0;
@@ -217,21 +226,80 @@ struct Parser
         if (i != string::npos)
             root = base.substr(0, i + 9);
     }
-    string resolve(string name)
+    // Where a file that this one names is. Kits get moved, and some name their samples by a folder on the
+    // computer they were made on. So a file that is not there is looked for by the last parts of its path,
+    // as many as possible, in this folder and then in the ones around it. A bare name only counts here.
+    string search(string name)
     {
         std::replace(name.begin(), name.end(), '\\', '/');
-        need(!name.empty() && name[0] != '/' && name.find(':') == string::npos, "Use relative SFZ paths");
-        auto path = fullPath(base + name);
-        need(path.compare(0, root.size(), root) == 0, "Sample outside library");
+        need(!name.empty(), "Missing SFZ file or sample");
+        const char* why = "Missing SFZ file or sample";
+        string path;
+        auto found = [&](const string& place)
+        {
+            struct stat st{};
+            if (place.size() >= PATH_MAX || stat(place.c_str(), &st) || !S_ISREG(st.st_mode))
+                return false;
+            path = fullPath(place);
+            if (path.compare(0, root.size(), root) == 0)
+                return true;
+            why = "Sample outside library";
+            return false;
+        };
+        if (name[0] != '/' && name.find(':') == string::npos && found(base + name))
+            return path;
+        vector<string> parts;
+        for (size_t at = 0; at < name.size();)
+        {
+            const size_t next = std::min(name.find('/', at), name.size());
+            const string part = name.substr(at, next - at);
+            if (!part.empty() && part != "." && part != ".." && part.find(':') == string::npos)
+                parts.push_back(part);
+            at = next + 1;
+        }
+        for (size_t first = 0; first < parts.size(); first++)
+        {
+            string tail = parts[first];
+            for (size_t i = first + 1; i < parts.size(); i++)
+                tail += '/' + parts[i];
+            for (string folder = base;; folder = directory(folder.substr(0, folder.size() - 1)))
+            {
+                if (found(folder + tail))
+                    return path;
+                if (folder.size() <= root.size() || first + 1 == parts.size())
+                    break;
+            }
+        }
+        throw Skip(why);
+    }
+    string resolve(const string& folder, const string& name)
+    {
+        const auto known = places.emplace(folder + '\n' + name, "");
+        auto& path = known.first->second;
+        if (known.second)
+        {
+            // A folder is text that comes before the name, but its last stroke is often left out.
+            const bool open = !folder.empty() && !strchr("/\\", folder.back());
+            try
+            {
+                path = search(folder + name);
+            }
+            catch (const Skip&)
+            {
+                if (!open)
+                    throw;
+                path = search(folder + '/' + name);
+            }
+        }
+        need(!path.empty(), "Missing SFZ file or sample");
         return path;
     }
     int sample(const string& name)
     {
-        auto file = resolve(prefix + name);
+        auto file = resolve(prefix, name);
         auto it = ids.find(file);
         if (it == ids.end())
         {
-            const size_t before = b.bytes;
             int id = -1;
             try
             {
@@ -244,7 +312,6 @@ struct Parser
             }
             catch (const std::runtime_error& e)
             {
-                b.bytes = before;
                 if (why.empty())
                     why = e.what();
             }
@@ -303,6 +370,7 @@ struct Parser
         }
         if (r.loop < Sustain)
             r.loopStart = r.loopEnd = 0;
+        r.cross = std::min({int(z.cross * s.rate), r.loopStart, r.loopEnd - r.loopStart});
         float fine = 0, volume = z.volume, amplitude = z.amplitude;
         if (z.rootFromSample && s.root >= 0)
         {
@@ -328,6 +396,22 @@ struct Parser
         r.tune = 100 * z.transpose + z.fine + fine;
         r.gain = gain(volume) * amplitude;
         r.delay += z.wait;
+        if (z.off != Zone::Fast)
+            r.offTime = z.off == Zone::Time ? z.offTime : -1;
+        if (!z.curve.empty())
+        {
+            // Straight lines from one stated velocity to the next, from silence at 0 up to 1 at 127.
+            auto points = z.curve;
+            points.emplace(0, 0.f);
+            points.emplace(127, 1.f);
+            std::array<float, 128> curve{};
+            for (auto to = std::next(points.begin()), from = points.begin(); to != points.end(); from = to++)
+                for (int v = from->first; v <= to->first; v++)
+                    curve[v] = from->second + (to->second - from->second) * (v - from->first) / (to->first - from->first);
+            if (b.curves.empty() || b.curves.back() != curve)
+                b.curves.push_back(curve);
+            r.curve = int(b.curves.size()) - 1;
+        }
         r.filter = z.cutoff > 0 ? z.filter : Open;
         r.cutoff = 1200 * std::log2(std::max(z.cutoff, 1.f) / 8.176f);
         if (r.switchKey >= 0)
@@ -596,6 +680,12 @@ struct Parser
             r.pan = val(-100, 100) * .01f;
         else if (k == "amp_veltrack")
             r.veltrack = val(-100, 100) * .01f;
+        else if (k == "amp_keytrack")
+            r.levelKey = val(-96, 12);
+        else if (k == "amp_keycenter")
+            r.levelCenter = std::max(0, key(x));
+        else if (controller(k, "amp_velcurve_") >= 0)
+            z.curve[std::min(controller(k, "amp_velcurve_"), 127)] = val(0, 1);
         else if (k == "cutoff")
             z.cutoff = val(0, 96000);
         else if (k == "resonance")
@@ -656,6 +746,15 @@ struct Parser
             need(found >= 0, "Unknown loop mode");
             z.mode = found;
         }
+        else if (k == "loop_crossfade" || k == "loopcrossfade")
+            z.cross = val(0, 100);
+        else if (k == "off_mode")
+        {
+            need(x == "fast" || x == "normal" || x == "time", "Unknown off mode");
+            z.off = x == "fast" ? Zone::Fast : x == "normal" ? Zone::Normal : Zone::Time;
+        }
+        else if (k == "off_time")
+            z.offTime = val(0, 100);
         else if (k == "group" || k == "polyphony_group")
             r.group = frame(-2147483647);
         else if (k == "off_by" || k == "offby")
@@ -702,7 +801,7 @@ struct Parser
             try
             {
                 need(a != string::npos && a < d, "Bad SFZ include");
-                File part(resolve(expand(line.substr(a + 1, d - a - 1))));
+                File part(resolve("", expand(line.substr(a + 1, d - a - 1))));
                 parse(part, depth + 1);
             }
             catch (const Skip& e)

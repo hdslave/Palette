@@ -358,10 +358,14 @@ int main(int argc, char** argv)
         screen->on_close(p);
         offerControls = true;
         screen->on_open(p, 780, 285);
-        // First row in the synthetic library is Acrylic.sf2. Enter through
+        // In the synthetic library a folder comes first, then Acrylic.sf2. Enter through
         // the default browser, even when there is no host file picker.
         tap(90, 104);
         tap(100, 70);
+        CHECK(save() == init);
+        tap(750, 20);
+        tap(90, 104);
+        CHECK(screen->selector_turn(p, 1) && screen->selector_push(p));
         CHECK(save().find("Samples/Acrylic.sf2") != string::npos);
         CHECK(restore(init));
         for (int i = 0; i < 6; i++)
@@ -718,6 +722,64 @@ int main(int argc, char** argv)
         };
         auto drawn = draws();
         CHECK(drawn.find('a') != string::npos && drawn.find('b') != string::npos && drawn == draws());
+        // Kits that were moved: the folders that came along are enough, a name alone is not.
+        load("Plain.sfz");
+        const auto here = strike(60, 100);
+        for (const char* file : {"Moved", "Drive", "Folder"})
+        {
+            load(string("Kit/Keys/") + file + ".sfz");
+            CHECK(strike(60, 100) == here);
+        }
+        load("Kit/Keys/Stray.sfz", false);
+        // The sharpest corner in a loop, or in what comes after the key goes up somewhere in it.
+        auto corner = [&](const char* file, int key, int held)
+        {
+            load(file);
+            auto x = strike(key, 127, held);
+            in.note(key, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+            for (float y : render(1500))
+                x.push_back(y);
+            float most = 0;
+            for (size_t i = 2 * 300; i < x.size(); i += 2)
+                most = std::max(most, std::abs(x[i] - 2 * x[i - 2] + x[i - 4]));
+            return most;
+        };
+        const float plainest = corner("Plain.sfz", 60, 20000);
+        CHECK(corner("Seam.sfz", 60, 20000) > 20 * plainest);
+        for (int held : {3000, 3700, 3820, 3840, 4100, 20000, 20711})
+            CHECK(corner("Cross.sfz", 60, held) < 1.2f * plainest);
+        CHECK(corner("Brief.sfz", 60, 20000) < 2 * plainest);
+        // A velocity curve of the file's own, and a level that falls a decibel a key.
+        load("Curve.sfz");
+        const double loudest = power(strike(60, 127), 0);
+        for (auto point : {std::pair<int, double>{100, 1}, {82, .625}, {64, .25}, {32, .125}})
+            CHECK(std::abs(power(strike(60, point.first), 0) / loudest - point.second) < .002);
+        CHECK(std::abs(20 * std::log10(power(strike(72, 127), 0) / loudest) + 12) < .1);
+        // Cut off by another group: gone at once, released, or faded over a time of its own.
+        auto after = [&](const char* file, int wait)
+        {
+            load(file);
+            strike(60, 127, 4000);
+            in.note(61, 1, 2);
+            render(wait);
+            return power(render(441), 0);
+        };
+        CHECK(after("Fast.sfz", 441) < 1e-5 && after("Normal.sfz", 441) > .01 && after("Normal.sfz", 13230) < 1e-5);
+        CHECK(after("Time.sfz", 4410) > .003 && after("Time.sfz", 22050) < 1e-5);
+        // A fine recording that fills the memory moves to 16 bits. The noise of that is 90 dB below it.
+        load("Big.sfz");
+        const auto packed = strike(60, 127, 4000);
+        double wrong = 0, whole = 0;
+        load("Fine.sfz");
+        const auto wide = strike(60, 127, 4000);
+        for (size_t i = 0; i < wide.size(); i++)
+        {
+            wrong += (packed[i] - wide[i]) * (packed[i] - wide[i]);
+            whole += wide[i] * wide[i];
+        }
+        printf("Fine recording in 16 bits: noise %.1f dB\n", 10 * std::log10(wrong / whole));
+        CHECK(wrong < 1e-9 * whole);
+        load("Huge.sfz", false);
         // Stopping and starting the plug-in needs no second look at the file.
         load("Plain.sfz");
         p->stop_processing(p);

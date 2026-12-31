@@ -40,7 +40,9 @@ struct Engine
         const Sample* sample = nullptr;
         const Lap* lap = nullptr;
         // The frames it reads now, of the sample or of the way round the loop, and the phase where they end.
-        const float *l, *r;
+        const float* wide[2];
+        const int16_t* words[2];
+        float unit;
         int64_t stop, quit;
         // The region's settings after this note's velocity and key.
         Tones own;
@@ -103,7 +105,7 @@ struct Engine
     void stop(int i);
     void cut(int i, double seconds = .004);
     void makeRoom();
-    void release(int i);
+    void release(int i, bool always = false);
     void midi(const clap_event_midi_t& e);
     void bent(Voice& v, float semis);
     void tune(Voice& v);
