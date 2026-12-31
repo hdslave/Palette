@@ -38,6 +38,8 @@ using std::vector;
 static clap_id suggested = CLAP_INVALID_ID;
 static bool offerControls = true, offerFiles = false;
 static std::string asked;
+static std::atomic<int> redraws{0};
+const sixteen_host_screen_t canvas = {sizeof(canvas), 2, [](const void*) { redraws++; }};
 const clap_host_remote_controls_t controls = {[](const clap_host_t*) {},
                                               [](const clap_host_t*, clap_id id) { suggested = id; }};
 const sixteen_host_sample_menu_t files = {sizeof(files), SIXTEEN_SAMPLE_MENU_VERSION,
@@ -55,6 +57,8 @@ clap_host_t host = {CLAP_VERSION_INIT,
                     [](const clap_host_t*, const char* name) -> const void* {
                         if (offerFiles && !strcmp(name, SIXTEEN_EXT_SAMPLE_MENU_HOST))
                             return &files;
+                        if (!strcmp(name, SIXTEEN_EXT_SCREEN_HOST))
+                            return &canvas;
                         return offerControls && !strcmp(name, CLAP_EXT_REMOTE_CONTROLS) ? &controls : nullptr;
                     },
                     [](const clap_host_t*) {},
@@ -106,6 +110,9 @@ int main(int argc, char** argv)
     auto menu = (const sixteen_plugin_sample_menu_t*)p->get_extension(p, SIXTEEN_EXT_SAMPLE_MENU);
     auto state = (const clap_plugin_state_t*)p->get_extension(p, CLAP_EXT_STATE);
     auto param = (const clap_plugin_params_t*)p->get_extension(p, CLAP_EXT_PARAMS);
+    char words[64];
+    CHECK(param->value_to_text(p, 1, 1.6, words, sizeof words) && !strcmp(words, "Stipple"));
+    CHECK(!param->value_to_text(p, 1, NAN, words, sizeof words));
     auto save = [&]()
     {
         string data;
@@ -418,6 +425,13 @@ int main(int argc, char** argv)
         tap(254, 104);
         CHECK(save() == init);
         CHECK(screen->selector_push(p) && save() == init);
+        // A project may ask for a Study that this version does not have. The list of Studies is the way out.
+        auto study = strike(60, 127);
+        string future = init;
+        future[future.find("PL") + 2] = 100;
+        CHECK(restore(future) && power(strike(60, 127), 0) == 0);
+        tap(254, 104);
+        CHECK(screen->selector_push(p) && save() == init && strike(60, 127) == study);
         load("Acrylic.sf2");
         auto sf2 = save();
         CHECK(sf2.find("Samples/Acrylic.sf2") != string::npos && sf2.find(root) == string::npos);
@@ -924,6 +938,12 @@ int main(int argc, char** argv)
         }
         snap("roll");
         CHECK(lit(2));
+        // Going back to the first step takes the light off the last one, with nothing playing.
+        redraws = 0;
+        p->reset(p);
+        CHECK(redraws == 1);
+        snap("rest", false);
+        CHECK(!lit(2));
         auto repeat = [&](int block)
         {
             p->reset(p);

@@ -1,6 +1,6 @@
 # Palette
 
-A stereo CLAP instrument for DriftOS on the TORAIZ SP-16. Open an SF2 program, an SFZ mapping or a built-in Study. Choose a paint to change the articulation, or assign paints to a repeating sequence of up to eight onsets.
+A stereo CLAP instrument for [DriftOS](https://github.com/hdslave/DriftOS) on the TORAIZ SP-16. Open an SF2 program, an SFZ mapping or a built-in Study. Choose a paint to change the articulation, or assign paints to a repeating sequence of up to eight onsets.
 
 ![Palette sound gallery](docs/studio.png)
 
@@ -10,7 +10,7 @@ Tested on a Mac and under ARM emulation. Physical SP-16 testing is still pending
 
 ## Build
 
-* **SP-16** — With the GCC 11 SP-16 toolchain image available, run `./build.sh`. The default Docker context is colima. Override DOCKER_CONTEXT on another machine. The wrapper builds ARMv7-A softfp with NEON, strips the module, checks symbol versions, exercises the stripped instrument under QEMU and packages the plug-in with its guide and licenses in dist/. Optionally place an ARM sp16plugins-check executable at build/sp16plugins-check for conformance testing.
+* **SP-16** — Run `./build.sh` with Docker and an image that holds GCC 11.4 for the SP-16. sp16plugins has a [recipe](https://github.com/hdslave/sp16plugins/blob/main/toolchain/Dockerfile) for such an image. Set SP16_IMAGE to its name and DOCKER_CONTEXT to yours, which is colima by default. The wrapper builds ARMv7-A softfp with NEON, strips the module, checks symbol versions, exercises the stripped instrument under QEMU and packages the plug-in with its guide and licenses in dist/. Optionally place an ARM sp16plugins-check executable at build/sp16plugins-check for conformance testing.
 * **Desktop** — Use CMake 3.16+, Python 3.8+ and a C++17 compiler. The macOS product is a bundle and the Linux product is a shared object. This instrument uses the sixteen screen extension in DriftOS. A generic CLAP host may show only the parameters.
 
 ```sh
@@ -26,7 +26,7 @@ Fixtures use synthetic test signals. An installed flac encoder adds a compressed
 
 ## Implementation
 
-The audio callback uses fixed voice storage, per-key zone lists, 32.32 sample positions, a direct path for aligned unity playback and a 24-tap windowed-sinc interpolator. Its table has 17 cutoff choices with 32 phases each, and a sample between two phases is a blend of both. The phases are shaped so that the blend’s error cancels out. The loader keeps 16-bit recordings in 16 bits, prepares filtered octaves, lays out every loop as one piece with octaves of its own, joins the two mono halves of a stereo SoundFont recording and indexes regions before handing off a bank. A three-slot exchange returns retired banks to the main thread. Filters, envelopes and LFOs are read every 32 samples counted from the start of each note, and the filter moves in a straight line in between, so the size of the host’s blocks makes no difference to the sound. The callback performs no file reads, dynamic allocation or mutex locking. A sleeping instance wakes for note events and edits.
+The audio callback uses fixed voice storage, per-key zone lists, 32.32 sample positions, a direct path for aligned unity playback and a 24-tap windowed-sinc interpolator. Its table has 17 cutoff choices with 32 phases each, and a sample between two phases is a blend of both. The phases are shaped so that the blend’s error cancels out. The loader keeps 16-bit recordings in 16 bits, prepares filtered octaves, lays out every loop as one piece with octaves of its own, joins the two mono halves of a stereo SoundFont recording and indexes regions before handing off a bank. A three-slot exchange returns retired banks to the main thread. LFOs and the envelopes of pitch and filter are read every 32 samples counted from the start of each note, and the filter moves in a straight line in between, so the size of the host’s blocks makes no difference to the sound. The callback performs no file reads, dynamic allocation or mutex locking. A sleeping instance wakes for note events and edits.
 
 The reference build computes every sample on the general path, frame by frame. The fast one works through whole stretches that stay in one stage of the envelope, on the SP-16 with a hand-written sum. Both add up the same windows in the same order and sound the same to the last bit. The controls are one window over the full-width painting, and the screen redraws a small strip of it for the playhead. The embedded artwork is supplied ready for building. See [art provenance](art/README.md). Regenerating the packed artwork with tools/prepare-art.sh requires macOS, CoreText and a Python with NumPy and Pillow (set PYTHON to choose one).
 

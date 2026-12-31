@@ -413,7 +413,7 @@ struct Glue
     static bool valueToText(const clap_plugin_t* p, clap_id id, double v, char* out, uint32_t size)
     {
         const int i = self(p).indexOf(id);
-        if (i < 0 || size == 0 || !out)
+        if (i < 0 || size == 0 || !out || !std::isfinite(v))
             return false;
         const ParamInfo& d = self(p).def_.params[i];
         if (d.toText)

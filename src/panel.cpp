@@ -482,8 +482,9 @@ bool Palette::action(int id)
         files(path.compare(0, root.size() + 8, root + "Samples/") == 0 ? directory(path) : root + "Samples/");
         break;
     case Gallery:
-        // The list of Studies. Coming from a file, the first one plays until another is chosen.
-        if (!path.empty())
+        // The list of Studies. Coming from a file, or from a Study that this version does not have, the first one
+        // plays until another is chosen.
+        if (!path.empty() || !display)
             choose("", 0);
         if (path.empty() && display)
         {

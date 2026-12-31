@@ -3,9 +3,11 @@
 
 ![The control window beside the six labeled paints](studio.png)
 
+Palette has been tested on a Mac and under ARM emulation. It has not run on a real SP-16 yet, so try it at home before you play it live.
+
 **Start with a sound.** On an instrument track choose Palette and play a pad. The first sound is Ochre Keys. Touch the arrows beside its name to try the six built-in Studies. Touch the sound name or **Studies** to choose from the list. You can also turn and press the selector.
 
-**Choose a paint.** The label on each paint says what it does. With **Sequence** unchecked, touch a paint or its label and play a new note to hear it. The yellow box in the window shows its name and effect. Tap that box or the marble bust to visit the Gallery Notes. Each card has a playing idea. Select **Use** to take that paint back to the palette. The **?** button opens the field guide. Tap the CD icon in the title bar for **About Palette**.
+**Choose a paint.** The label on each paint says what it does. With **Sequence** unchecked, touch a paint or its label and play a new note to hear it. The yellow box in the window shows its name and effect. Tap that box or the marble bust to visit the Gallery Notes. Each card has a playing idea. Select **Use** to take that paint back to the palette. The **?** button opens the field guide. Tap the CD icon in the title bar for [**About Palette**](about.png).
 
 ![A gallery note for Impasto](impasto.png)
 
@@ -21,11 +23,13 @@
 ## Paint a rhythm
 
 1. Choose a paint, then tap one or more of the eight numbers to apply it. Check **Sequence** to turn it on. The steps are grayed out while it is off.
-2. Play a series of notes. Each new onset uses the next paint. Notes played within 30 ms of each other count as one chord and take one step. The same key struck again always takes the next one. Holding a note or leaving a rest keeps the same place.
+2. Play a series of notes. Each new onset uses the next paint. Notes that start within 30 ms of the first one count as one chord and take one step. The same key struck again always takes the next one. Holding a note or leaving a rest keeps the same place.
 3. Try a three-step pattern of Ivory, Stipple and Impasto against a four-hit phrase. Set **Steps** to 3. Listen to the accent shift with each repeat.
 4. Use DriftOS MIDI FX for note generation and timing. The paints follow the resulting hits. Starting the song, going back to its beginning, a global note reset or switching the sequence off and back on returns to the first step.
 
 With **Sequence** checked, the paint you pick edits the pattern. Uncheck it to play that paint directly. Depth at zero bypasses all paint effects. Reverse is either on or off.
+
+![Sequence checked, with a paint on each of the eight steps](painted.png)
 
 ![Quick guide](guide.png)
 
@@ -52,7 +56,7 @@ Extract the SP-16 ZIP. Copy the two items inside it, `Palette.clap` and the `Pal
 
 Put your .sf2 banks or .sfz instruments under `Samples/`. Preserve the layout of each kit, including its referenced samples and includes. For example, an instrument at `Samples/Pastel/Keys.sfz` with `sample=Waves/C4.wav` needs `Samples/Pastel/Waves/C4.wav`.
 
-* **Browse** opens the plug-in's own file list. Tap a row or use the selector and Open. **Up** returns one level. **DriftOS files** opens the DriftOS browser. Choose an SF2 or SFZ there, then tap the back arrow to play it in Palette. The button carries the name of the app that runs Palette and is hidden if that app has no browser. A check mark identifies the loaded file. Instrument files have no waveform preview. DriftOS 0.0.7 and earlier list only audio there, so use Palette’s own **Browse** list.
+* **Browse** opens the plug-in's own file list. Tap a row or use the selector and Open. **Up** returns one level. A check mark identifies the loaded file. An app can offer its own file browser as well. Palette then shows a button with the app’s name, such as **DriftOS files**. DriftOS 0.0.7 has no such browser, and a later one may list only audio files, so **Browse** is the way to open instruments.
 * For a SoundFont, tap the name to see programs or use the arrows to step through them. The arrows skip a program that cannot be played. For an SFZ, tap its name to reopen the folder. **Studies** opens the list of built-in sounds. If a file was loaded, Ochre Keys plays until you choose another. Changing the sound this way preserves the paints. Loading a factory preset from the host resets the controls and pattern.
 * When saving a project or preset, Palette remembers the instrument location, program index, settings and paint sequence. Keep the files in place. Stick paths are relative to the stick, so they can move with the project. A missing instrument recalls silently. Restore the files and tap the name to retry, or choose a replacement. A rejected file picked manually leaves the previous sound in place.
 

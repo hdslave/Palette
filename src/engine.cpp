@@ -169,7 +169,7 @@ inline float saturated(float x)
 {
     return x / (1 + .64f * std::abs(x));
 }
-// 2 to the x, good to fourteen digits. The C library's takes over a thousand instructions on the SP-16,
+// 2 to the x, good to fourteen digits. The C library's takes over a thousand ARM instructions,
 // and every note needs a few.
 double raise(double x)
 {

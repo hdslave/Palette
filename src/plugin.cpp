@@ -15,7 +15,7 @@ constexpr auto Auto = CLAP_PARAM_IS_AUTOMATABLE, Step = CLAP_PARAM_IS_STEPPED;
 constexpr auto Enum = Auto | Step | CLAP_PARAM_IS_ENUM;
 void brushText(double v, char* s, unsigned n)
 {
-    snprintf(s, n, "%s", pigments[int(std::clamp(v, 0., 5.))]);
+    snprintf(s, n, "%s", pigments[int(std::clamp(v, 0., 5.) + .5)]);
 }
 bool parseBrush(const char* s, double* v)
 {
@@ -291,7 +291,8 @@ bool Palette::onActivate(double rate)
 void Palette::onReset()
 {
     engine.reset();
-    highlight = -1;
+    if (highlight.exchange(-1) != -1 && open.load(std::memory_order_relaxed))
+        screenChanged();
 }
 void Palette::onParamChanged(uint32_t i, double x)
 {
