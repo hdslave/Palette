@@ -73,7 +73,7 @@ const clap_plugin_descriptor_t desc = {CLAP_VERSION_INIT,
                                        "",
                                        "",
                                        "",
-                                       "0.1.0",
+                                       "0.1.1",
                                        "SoundFont and SFZ player with a paintable articulation sequence",
                                        features};
 const tpl::PluginDef def = {&desc, params, Count, pages, 2, false, 1};

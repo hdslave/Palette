@@ -711,7 +711,7 @@ uint32_t Palette::draw(const sixteen_screen_surface_t& s, bool force, sixteen_sc
                 }
         label(c, {31, 147, 328, 45}, "Sound Gallery", light, true);
         c.text(399, 65, "Palette", 2, ink, true);
-        c.text(399, 96, "Version 0.1.0", 2, ink);
+        c.text(399, 96, "Version 0.1.1", 2, ink);
         c.text(399, 127, "SoundFont 2 and SFZ player", 2, ink);
         c.line(399, 161, 751, 161, shadow, 1);
         c.line(399, 162, 751, 162, cream, 1);
