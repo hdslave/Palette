@@ -81,6 +81,48 @@ void aim(Voice& v)
                          : v.quit;
     v.direct = v.even && !(v.phase & ((one << v.level) - 1));
 }
+// Frames in 16 bits as the numbers they stand for. It works in eights, on past the last one.
+inline void widen(const int16_t* x, float unit, float* to, int n)
+{
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+    // A recording's own 16 bits need no multiplication.
+    if (unit == 1.f / 32768)
+    {
+#ifdef __arm__
+        // GCC adds up an address for every load and store.
+        asm volatile("1:\n\t"
+                     "vld1.16 {d16-d17}, [%[x]]!\n\t"
+                     "subs %[n], %[n], #8\n\t"
+                     "vmovl.s16 q9, d17\n\t"
+                     "vmovl.s16 q8, d16\n\t"
+                     "vcvt.f32.s32 q9, q9, #15\n\t"
+                     "vcvt.f32.s32 q8, q8, #15\n\t"
+                     "vst1.32 {d16-d19}, [%[to]]!\n\t"
+                     "bgt 1b"
+                     : [x] "+&r"(x), [to] "+&r"(to), [n] "+&r"(n)
+                     :
+                     : "q8", "q9", "cc", "memory");
+#else
+        for (int i = 0; i < n; i += 8)
+        {
+            const int16x8_t y = vld1q_s16(x + i);
+            vst1q_f32(to + i, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(y)), 15));
+            vst1q_f32(to + i + 4, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(y)), 15));
+        }
+#endif
+        return;
+    }
+    for (int i = 0; i < n; i += 8)
+    {
+        const int16x8_t y = vld1q_s16(x + i);
+        vst1q_f32(to + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y))), unit));
+        vst1q_f32(to + i + 4, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y))), unit));
+    }
+#else
+    for (int i = 0; i < n; i++)
+        to[i] = x[i] * unit;
+#endif
+}
 // One frame of a voice.
 inline float look(const Voice& v, int side, int64_t place, const float (*table)[taps])
 {
@@ -89,10 +131,8 @@ inline float look(const Voice& v, int side, int64_t place, const float (*table)[
         return v.unit ? v.words[side][first] * v.unit : v.wide[side][first];
     if (!v.unit)
         return read(v.wide[side], place, table);
-    float x[taps];
-    const int16_t* from = v.words[side] + first - (taps / 2 - 1);
-    for (int i = 0; i < taps; i++)
-        x[i] = from[i] * v.unit;
+    alignas(16) float x[taps];
+    widen(v.words[side] + first - (taps / 2 - 1), v.unit, x, taps);
     return read(x + taps / 2 - 1, uint32_t(place), table);
 }
 // The voice has come to the end of what it reads: go round the loop, or say that the sample is over.
@@ -1114,21 +1154,6 @@ void sweep(const float* l, const float* r, int64_t place, int64_t step, const fl
     }
 }
 #endif
-// Frames in 16 bits as the numbers they stand for. It works in eights, on past the last one.
-inline void widen(const int16_t* x, float unit, float* to, int n)
-{
-#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
-    for (int i = 0; i < n; i += 8)
-    {
-        const int16x8_t y = vld1q_s16(x + i);
-        vst1q_f32(to + i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y))), unit));
-        vst1q_f32(to + i + 4, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y))), unit));
-    }
-#else
-    for (int i = 0; i < n; i++)
-        to[i] = x[i] * unit;
-#endif
-}
 // The next frames of a voice, none of them past the end of what it reads.
 template <bool Stereo> [[gnu::noinline]] void gather(Voice& v, float* a, float* b, int n)
 {
