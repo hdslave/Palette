@@ -290,13 +290,18 @@ struct Parser
             why = "Sample outside library";
             return false;
         };
+        const auto below = [](const string& text)
+        { return !text.empty() && text[0] != '/' && text.find(':') == string::npos; };
         for (auto& text : names)
         {
             std::replace(text.begin(), text.end(), '\\', '/');
-            if (!text.empty() && text[0] != '/' && text.find(':') == string::npos &&
-                (found(base + text) || (text.find("../") != string::npos && found(direct(base + text)))))
+            if (below(text) && found(base + text))
                 return path;
         }
+        // Only now, since a path that works is the right one. With the stroke first: "Drums../" is no folder.
+        for (auto text = names.rbegin(); text != names.rend(); ++text)
+            if (below(*text) && text->find("../") != string::npos && found(direct(base + *text)))
+                return path;
         for (const auto& text : names)
         {
             vector<string> parts;

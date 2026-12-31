@@ -739,7 +739,7 @@ int main(int argc, char** argv)
         // Kits that were moved: the folders that came along are enough, a name alone is not.
         load("Plain.sfz");
         const auto here = strike(60, 100);
-        for (const char* file : {"Moved", "Drive", "Folder", "Stroke", "Self", "Above", "Beside"})
+        for (const char* file : {"Moved", "Drive", "Folder", "Stroke", "Self", "Above", "Beside", "Works", "Open"})
         {
             load(string("Kit/Keys/") + file + ".sfz");
             CHECK(strike(60, 100) == here);
