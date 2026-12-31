@@ -1,5 +1,6 @@
 // See docs/LICENSE.txt
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -44,8 +45,46 @@ struct Level
     float* wide(int channel) { return floats[channel].data() + pad; }
     const float* wide(int channel) const { return floats[channel].data() + pad; }
     float at(int channel, int frame) const { return unit ? word(channel)[frame] * unit : wide(channel)[frame]; }
+    static int16_t narrow(float x) { return int16_t(std::clamp(int(x + (x < 0 ? -.5f : .5f)), -32767, 32767)); }
     // Moves floats to 16 bits that reach just as far as the loudest of them.
     void pack();
+    // Takes in frames from something that writes some of them at a time, as floats, for all channels. For 16 bits
+    // it is asked twice, first for the loudest of them, so that there is never a copy of everything in floats.
+    template <class Make> void fill(Make make)
+    {
+        constexpr int most = 4096;
+        vector<float> piece(unit ? 2 * most : 0);
+        auto each = [&](auto use)
+        {
+            for (int i = 0; i < count; i += most)
+            {
+                const int n = std::min(most, count - i);
+                float* to[2] = {};
+                for (int c = 0; c < channels; c++)
+                    to[c] = unit ? piece.data() + c * most : wide(c) + i;
+                make(i, n, to);
+                for (int c = 0; c < channels; c++)
+                    use(c, i, n, to[c]);
+            }
+        };
+        float peak = 1.e-6f;
+        each(
+            [&](int, int, int n, const float* x)
+            {
+                if (unit)
+                    for (int i = 0; i < n; i++)
+                        peak = std::max(peak, std::abs(x[i]));
+            });
+        if (!unit)
+            return;
+        each(
+            [&](int c, int first, int n, const float* x)
+            {
+                for (int i = 0; i < n; i++)
+                    word(c)[first + i] = narrow(x[i] * (32767 / peak));
+            });
+        unit = peak * (1.f / 32767);
+    }
 };
 struct Sample
 {
@@ -169,7 +208,8 @@ struct Bank
     size_t bytes = 0;
     // Set when only 16 bits a frame leave room for everything.
     bool tight = false;
-    // Room for the frames of a recording that has 16 bits or a finer one, which `keep` then takes in.
+    // Room for the frames of a recording that has 16 bits or a finer one, which `keep` then takes in. A finer one
+    // has to use `fill`, because it gets 16 bits if there is no room for more.
     Level room(int frames, int channels, bool fine);
     void keep(vector<Level>& levels, Level level);
     void prepare(double rate);

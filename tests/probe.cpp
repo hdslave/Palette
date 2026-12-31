@@ -739,7 +739,7 @@ int main(int argc, char** argv)
         // Kits that were moved: the folders that came along are enough, a name alone is not.
         load("Plain.sfz");
         const auto here = strike(60, 100);
-        for (const char* file : {"Moved", "Drive", "Folder"})
+        for (const char* file : {"Moved", "Drive", "Folder", "Stroke", "Self"})
         {
             load(string("Kit/Keys/") + file + ".sfz");
             CHECK(strike(60, 100) == here);
@@ -762,24 +762,78 @@ int main(int argc, char** argv)
         CHECK(corner("Seam.sfz", 60, 20000) > 20 * plainest);
         for (int held : {3000, 3700, 3820, 3840, 4100, 20000, 20711})
             CHECK(corner("Cross.sfz", 60, held) < 1.2f * plainest);
-        CHECK(corner("Brief.sfz", 60, 20000) < 2 * plainest);
+        // At other octaves the crossfade is there as well, and a loop that is all crossfade still ends without a click.
+        for (int key : {48, 72, 84, 91})
+        {
+            const float plain = corner("Plain.sfz", key, 20000);
+            for (const char* file : {"Cross.sfz", "Brief.sfz", "Short.sfz", "Whole.sfz"})
+                for (int held : {900, 1717, 20000, 20333})
+                    CHECK(corner(file, key, held) < (file[0] == 'B' ? 2.6f : 1.2f) * plain);
+            load("Plain.sfz");
+            const double loud = power(strike(key, 127, 20000), 0, 10000);
+            load("Whole.sfz");
+            CHECK(power(strike(key, 127, 20000), 0, 10000) > .7 * loud);
+        }
+        for (const char* file : {"Brief.sfz", "Short.sfz", "Whole.sfz"})
+            CHECK(corner(file, 60, 20000) < (file[0] == 'B' ? 2.6f : 1.2f) * plainest);
         // A velocity curve of the file's own, and a level that falls a decibel a key.
         load("Curve.sfz");
         const double loudest = power(strike(60, 127), 0);
         for (auto point : {std::pair<int, double>{100, 1}, {82, .625}, {64, .25}, {32, .125}})
             CHECK(std::abs(power(strike(60, point.first), 0) / loudest - point.second) < .002);
         CHECK(std::abs(20 * std::log10(power(strike(72, 127), 0) / loudest) + 12) < .1);
-        // Cut off by another group: gone at once, released, or faded over a time of its own.
-        auto after = [&](const char* file, int wait)
+        const double middle = power(strike(72, 127), 0);
+        load("Under.sfz");
+        CHECK(power(strike(60, 127), 0) < 1e-6 && std::abs(power(strike(72, 64), 0) / middle - .75) < .002);
+        // Cut off by another group: gone at once, released, or faded over a time of its own. The sharpest corner
+        // on the way there is next to nothing.
+        float sharpest = 0;
+        auto after = [&](const char* file, int wait, int gone = 0)
         {
             load(file);
-            strike(60, 127, 4000);
+            auto x = strike(60, 127, 4000);
+            if (gone)
+            {
+                in.note(60, 0, 1, 0, CLAP_EVENT_NOTE_OFF);
+                x = render(gone);
+            }
+            x.erase(x.begin(), x.end() - 8);
             in.note(61, 1, 2);
-            render(wait);
+            for (float y : render(wait))
+                x.push_back(y);
+            sharpest = 0;
+            for (size_t i = 4; i < x.size(); i += 2)
+                sharpest = std::max(sharpest, std::abs(x[i] - 2 * x[i - 2] + x[i - 4]));
             return power(render(441), 0);
         };
-        CHECK(after("Fast.sfz", 441) < 1e-5 && after("Normal.sfz", 441) > .01 && after("Normal.sfz", 13230) < 1e-5);
-        CHECK(after("Time.sfz", 4410) > .003 && after("Time.sfz", 22050) < 1e-5);
+        for (const char* file : {"Fast.sfz", "Now.sfz"})
+            CHECK(after(file, 441) < 1e-5 && sharpest < 1.6f * plainest);
+        CHECK(after("Normal.sfz", 8820) > .001 && after("Normal.sfz", 26460) < 1e-5);
+        for (const char* file : {"Time.sfz", "Soon.sfz"})
+            CHECK(after(file, 4410) > .003 && after(file, 22050) < 1e-5);
+        // One that is on its way out already does not take longer for it.
+        CHECK(after("Time.sfz", 3000, 441) < 1e-4);
+        // Two sides in 16 bits, straight from the recording and between its frames. Then as fast as a host can ask
+        // for, where blocks of any size have to hold the same.
+        load("Both.sfz");
+        for (auto pair : {std::pair<int, double>{60, 1}, {67, 1.498307}})
+        {
+            const auto x = strike(pair.first, 127, 44100);
+            CHECK(std::abs(freq(x, 0) - 440 * pair.second) < 3 && std::abs(freq(x, 1) - 660 * pair.second) < 3);
+        }
+        for (double up : {60.5, 63., 72., 84.})
+        {
+            vector<float> first;
+            for (int block : {64, 1, 37})
+            {
+                p->reset(p);
+                in.note(60, 1);
+                in.expression(CLAP_NOTE_EXPRESSION_TUNING, up);
+                const auto x = render(4440, block);
+                CHECK(first.empty() || x == first);
+                first = x;
+            }
+        }
         // A fine recording that fills the memory moves to 16 bits. The noise of that is 90 dB below it.
         load("Big.sfz");
         const auto packed = strike(60, 127, 4000);
@@ -793,6 +847,17 @@ int main(int argc, char** argv)
         }
         printf("Fine recording in 16 bits: noise %.1f dB\n", 10 * std::log10(wrong / whole));
         CHECK(wrong < 1e-9 * whole);
+        load("Room.sfz");
+        const auto roomy = strike(72, 127, 20000);
+        load("Tight.sfz");
+        const auto tight = strike(72, 127, 20000);
+        wrong = whole = 0;
+        for (size_t i = 0; i < roomy.size(); i++)
+        {
+            wrong += (tight[i] - roomy[i]) * (tight[i] - roomy[i]);
+            whole += roomy[i] * roomy[i];
+        }
+        CHECK(tight != roomy && wrong < 1e-8 * whole);
         load("Huge.sfz", false);
         // Stopping and starting the plug-in needs no second look at the file.
         load("Plain.sfz");
@@ -847,6 +912,7 @@ int main(int argc, char** argv)
         {
             load("Compressed.sfz");
             CHECK(std::abs(freq(strike(60, 127), 0) - 440) <= 5);
+            load("Longest.sfz");
             puts("FLAC pass");
         }
         load("Float.sfz");

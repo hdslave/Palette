@@ -413,22 +413,33 @@ void soundFont(Bank& b, File& file, int index, int step, double rate)
             Sample s;
             s.rate = cut.rate;
             Level l = b.room(cut.frames, cut.right < 0 ? 1 : 2, low.len);
-            for (int channel = 0; channel < l.channels; channel++)
+            auto pieces = [&](int channel, int i, int n)
             {
                 const int first = channel ? cut.right : cut.first;
-                for (int i = 0; i < cut.frames; i += 8192)
-                {
-                    int m = std::min(8192, cut.frames - i);
-                    file.read(hi.pos + 2 * (first + i), words.data(), 2 * m);
-                    if (low.len)
-                        file.read(low.pos + first + i, extra.data(), m);
-                    for (int j = 0; j < m; j++)
-                        if (low.len)
-                            l.wide(channel)[i + j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
-                        else
+                file.read(hi.pos + 2 * (first + i), words.data(), 2 * n);
+                if (low.len)
+                    file.read(low.pos + first + i, extra.data(), n);
+            };
+            if (low.len)
+                l.fill(
+                    [&](int i, int n, float** to)
+                    {
+                        for (int channel = 0; channel < l.channels; channel++)
+                        {
+                            pieces(channel, i, n);
+                            for (int j = 0; j < n; j++)
+                                to[channel][j] = (s16(&words[2 * j]) * 256 + extra[j]) * (1.f / 8388608);
+                        }
+                    });
+            else
+                for (int channel = 0; channel < l.channels; channel++)
+                    for (int i = 0; i < cut.frames; i += 8192)
+                    {
+                        const int n = std::min(8192, cut.frames - i);
+                        pieces(channel, i, n);
+                        for (int j = 0; j < n; j++)
                             l.word(channel)[i + j] = int16_t(s16(&words[2 * j]));
-                }
-            }
+                    }
             b.keep(s.levels, std::move(l));
             b.samples.push_back(std::move(s));
         }

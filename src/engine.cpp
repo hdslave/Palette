@@ -84,7 +84,7 @@ void aim(Voice& v)
 // Frames in 16 bits as the numbers they stand for. It works in eights, on past the last one.
 inline void widen(const int16_t* x, float unit, float* to, int n)
 {
-#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR)
+#if defined(__ARM_NEON) && !defined(PALETTE_SCALAR) && !defined(PALETTE_REFERENCE)
     // A recording's own 16 bits need no multiplication.
     if (unit == 1.f / 32768)
     {
@@ -127,6 +127,13 @@ inline void widen(const int16_t* x, float unit, float* to, int n)
 inline float look(const Voice& v, int side, int64_t place, const float (*table)[taps])
 {
     const int first = int(place >> 32);
+#ifdef PALETTE_REFERENCE
+    // Whatever a window covers has to be there. Around a sample that is silence, on the way round a loop it is not.
+    const auto& level = (v.round ? v.lap->levels : v.sample->levels)[v.level];
+    const int at = first - (v.round ? v.lap->base >> v.level : 0), spare = v.round ? 0 : Level::pad;
+    if (at - (v.direct ? 0 : taps / 2 - 1) < -spare || at + (v.direct ? 0 : taps / 2) >= level.frames() + spare)
+        std::abort();
+#endif
     if (v.direct)
         return v.unit ? v.words[side][first] * v.unit : v.wide[side][first];
     if (!v.unit)
@@ -368,11 +375,15 @@ void Engine::unloop(Voice& v)
 {
     if (!v.looping)
         return;
+    // Next to a crossfade the way round the loop differs from the sample. If that is all of it, stay.
+    const int length = v.lap->end - v.lap->start, near = (v.level ? 43 : 12) << v.level;
+    if (v.lap->cross && v.lap->cross + 2 * near > length)
+        return;
     v.looping = false;
     if (v.round)
     {
-        const int past = int(v.phase >> 32) - v.lap->start, length = v.lap->end - v.lap->start;
-        const int clear = std::min((v.level ? 43 : 12) << v.level, length - 1), at = past < length ? past : past % length;
+        const int past = int(v.phase >> 32) - v.lap->start, clear = std::min(near, length - 1);
+        const int at = past < length ? past : past % length;
         if (at >= length - v.lap->cross - clear)
             v.quit = v.phase + one * (length - at + clear);
         else if (past < length)
@@ -812,11 +823,16 @@ void Engine::note(const clap_event_note_t& e)
                     const float seconds = voice[j].region->offTime;
                     if (seconds >= 0 && seconds <= .01f)
                     {
-                        cut(j, seconds);
+                        cut(j, std::max(seconds, .004f));
                         continue;
                     }
                     if (seconds > 0)
-                        voice[j].releaseMul = exponential(-9.21034 / (seconds * rate));
+                    {
+                        // A note that is ending already never takes longer for it.
+                        const float mul = exponential(-9.21034 / (seconds * rate));
+                        auto& ending = voice[j].releaseMul;
+                        ending = voice[j].stage < ReleaseLevel ? mul : std::min(ending, mul);
+                    }
                     release(j, true);
                 }
         makeRoom();
@@ -1195,7 +1211,8 @@ template <bool Stereo> [[gnu::noinline]] void gather(Voice& v, float* a, float* 
         const int64_t far = std::abs(step);
         if (m * far > room * one)
             m = int(room * one / far) & ~3;
-        if (!m)
+        // The sum works in fours, so a stretch never starts between them.
+        if (!m || i % 4)
         {
             a[i] = look(v, 0, place, table);
             if constexpr (Stereo)

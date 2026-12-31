@@ -48,15 +48,11 @@ void Level::pack()
         for (float x : floats[c])
             peak = std::max(peak, std::abs(x));
     unit = peak * (1.f / 32767);
-    const float most = 1 / unit;
     for (int c = 0; c < channels; c++)
     {
         words[c].resize(count + 2 * pad);
         for (int i = 0; i < count; i++)
-        {
-            const float x = wide(c)[i] * most;
-            word(c)[i] = int16_t(std::clamp(int(x + (x < 0 ? -.5f : .5f)), -32767, 32767));
-        }
+            word(c)[i] = narrow(wide(c)[i] * (32767 / peak));
         vector<float>().swap(floats[c]);
     }
 }
@@ -85,19 +81,17 @@ Level Bank::room(int frames, int channels, bool fine)
     if (size() > maxPCM - bytes)
         throw Full();
     Level level;
-    level.resize(frames, channels, fine ? 0 : 1.f / 32768);
+    level.resize(frames, channels, fine && !tight ? 0 : 1.f / 32768);
     return level;
 }
 void Bank::keep(vector<Level>& levels, Level level)
 {
-    if (tight && !level.unit)
-        level.pack();
     bytes += level.bytes();
     levels.push_back(std::move(level));
 }
 // A half-band stage before the final polyphase interpolator. Only prepare octaves
 // reached by this mapping. The same PCM belongs to every region referencing it.
-static void octave(const Level& from, int channel, float* y)
+static void octave(const Level& from, int channel, int begin, int count, float* y)
 {
     // 63-tap Blackman half-band. Symmetry and alternate zeros leave sixteen pairs.
     static constexpr float h[] = {0.317054212815f,    -0.102388378895f,    0.0576399521295f,   -0.0373837887382f,
@@ -110,15 +104,15 @@ static void octave(const Level& from, int channel, float* y)
         scale += 2 * c;
     // Every other frame has a weight of its own. The ones in between are added two and two.
     float between[most + 2 * pairs];
-    const int n = from.frames(), count = (n + 1) / 2;
+    const int n = from.frames();
     for (int first = 0; first < count; first += most)
     {
         const int size = std::min(most, count - first);
         float* out = y + first;
         for (int i = 0; i < size; i++)
-            out[i] = .5f * from.at(channel, 2 * (first + i));
+            out[i] = .5f * from.at(channel, 2 * (begin + first + i));
         for (int i = 0; i < size + 2 * pairs; i++)
-            between[i] = from.at(channel, std::clamp(2 * (first + i - pairs) + 1, 0, n - 1));
+            between[i] = from.at(channel, std::clamp(2 * (begin + first + i - pairs) + 1, 0, n - 1));
         for (int k = 0; k < pairs; k++)
         {
             const float *before = between + pairs - 1 - k, *after = between + pairs + k;
@@ -142,8 +136,12 @@ void Bank::octaves(vector<Level>& levels, size_t count)
     {
         const int n = levels.back().frames(), channels = levels.back().channels;
         Level next = room((n + 1) / 2, channels, true);
-        for (int c = 0; c < channels; c++)
-            octave(levels.back(), c, next.wide(c));
+        next.fill(
+            [&](int first, int size, float** to)
+            {
+                for (int c = 0; c < channels; c++)
+                    octave(levels.back(), c, first, size, to[c]);
+            });
         keep(levels, std::move(next));
     }
 }
@@ -161,10 +159,15 @@ void Bank::lay(Lap& lap)
     // A voice that lets go close to the seam, or in a crossfade, first goes on to the start of the loop.
     const int n = lap.leave + 3 * reach + (lap.whole || cross > length - 2 * reach ? cross : 0) - lap.base;
     const int channels = samples[lap.sample].levels[0].channels;
-    Level level = room(n, channels, cross || !samples[lap.sample].levels[0].unit);
+    // The recording's own 16 bits are enough for what is made of them.
+    Level level = room(n, channels, !samples[lap.sample].levels[0].unit);
     const Level& all = samples[lap.sample].levels[0];
-    if (level.unit)
-        level.unit = all.unit;
+    // The frame of the sample that is `i` frames into it.
+    auto from = [&](int i)
+    {
+        const int t = lap.base + i;
+        return t < lap.end ? t : lap.start + (t - lap.end) % length;
+    };
     // Two sounds that move together add up in full, others by their power. Each frame of the crossfade
     // is as loud as the frames around it.
     double both = 0, power = 0;
@@ -176,27 +179,31 @@ void Bank::lay(Lap& lap)
             power += .5 * (x * x + y * y);
         }
     const float alike = power > 0 ? float(std::clamp(both / power, 0., 1.)) : 1;
-    for (int c = 0; c < channels; c++)
-        for (int i = std::max(0, -lap.base), t = lap.base + i; i < n; i++, t++)
-        {
-            if (t == lap.end)
-                t = lap.start;
-            if (level.unit)
+    if (all.unit && !cross)
+    {
+        level.unit = all.unit;
+        for (int c = 0; c < channels; c++)
+            for (int i = std::max(0, -lap.base); i < n; i++)
+                level.word(c)[i] = all.word(c)[from(i)];
+    }
+    else
+        level.fill(
+            [&](int first, int size, float** to)
             {
-                level.word(c)[i] = all.word(c)[t];
-                continue;
-            }
-            float x = all.at(c, t);
-            if (t >= lap.end - cross)
-            {
-                const float in = (t - (lap.end - cross) + .5f) / cross, out = 1 - in;
-                x = (out * x + in * all.at(c, t - length)) / std::sqrt(in * in + out * out + 2 * alike * in * out);
-            }
-            level.wide(c)[i] = x;
-        }
-    // The recording's own 16 bits are enough for what is made of them.
-    if (all.unit && !level.unit)
-        level.pack();
+                for (int c = 0; c < channels; c++)
+                    for (int i = 0; i < size; i++)
+                    {
+                        const int t = from(first + i);
+                        float x = t < 0 ? 0 : all.at(c, t);
+                        if (t >= lap.end - cross)
+                        {
+                            const float in = (t - (lap.end - cross) + .5f) / cross, out = 1 - in;
+                            x = (out * x + in * all.at(c, t - length)) /
+                                std::sqrt(in * in + out * out + 2 * alike * in * out);
+                        }
+                        to[c][i] = x;
+                    }
+            });
     keep(lap.levels, std::move(level));
     octaves(lap.levels, samples[lap.sample].levels.size());
 }

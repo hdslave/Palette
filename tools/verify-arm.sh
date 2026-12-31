@@ -12,7 +12,9 @@ cd "$scratch"
 python3 -B "$work/tests/fixtures.py"
 # Optional local FLAC fixture when the cross image lacks a command-line encoder.
 if [ ! -f build/stick/Samples/Sample.flac ] && [ -f "$work/build/stick/Samples/Sample.flac" ]; then
-    cp "$work/build/stick/Samples/Sample.flac" "$work/build/stick/Samples/Compressed.sfz" build/stick/Samples/
+    for file in Sample.flac Compressed.sfz Long.flac Longest.sfz; do
+        cp "$work/build/stick/Samples/$file" build/stick/Samples/
+    done
 fi
 $run "$probe" "$so"
 cp build/*.raw "$work/build/arm/"

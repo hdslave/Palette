@@ -14,28 +14,38 @@ Sample flac(Bank& bank, const string& path)
     struct stat st{};
     check(!stat(path.c_str(), &st) && S_ISREG(st.st_mode), "Missing FLAC");
     std::unique_ptr<drflac, decltype(&drflac_close)> f(drflac_open_file(path.c_str(), nullptr), drflac_close);
-    check(f && f->totalPCMFrameCount && f->totalPCMFrameCount <= maxPCM / 4 && (f->channels == 1 || f->channels == 2) &&
-              f->sampleRate >= 400 && f->sampleRate <= 384000,
+    check(f && f->totalPCMFrameCount && f->totalPCMFrameCount <= maxPCM / sizeof(int16_t) &&
+              (f->channels == 1 || f->channels == 2) && f->sampleRate >= 400 && f->sampleRate <= 384000,
           "Invalid or oversized FLAC");
     Sample s;
     s.rate = f->sampleRate;
     int n = int(f->totalPCMFrameCount), nc = f->channels;
     const bool fine = f->bitsPerSample > 16;
     Level l = bank.room(n, nc, fine);
-    vector<float> floats(fine ? 4096 * nc : 0);
-    vector<int16_t> words(fine ? 0 : 4096 * nc);
-    for (int i = 0; i < n; i += 4096)
+    if (fine)
     {
-        const unsigned count = std::min(4096, n - i);
-        check((fine ? drflac_read_pcm_frames_f32(f.get(), count, floats.data())
-                    : drflac_read_pcm_frames_s16(f.get(), count, words.data())) == count,
-              "Short FLAC read");
-        for (int c = 0; c < nc; c++)
-            for (unsigned j = 0; j < count; j++)
-                if (fine)
-                    l.wide(c)[i + j] = floats[j * nc + c];
-                else
-                    l.word(c)[i + j] = words[j * nc + c];
+        vector<float> all(4096 * nc);
+        l.fill(
+            [&](int i, int m, float** to)
+            {
+                check(i || drflac_seek_to_pcm_frame(f.get(), 0), "Short FLAC read");
+                check(drflac_read_pcm_frames_f32(f.get(), m, all.data()) == unsigned(m), "Short FLAC read");
+                for (int c = 0; c < nc; c++)
+                    for (int j = 0; j < m; j++)
+                        to[c][j] = all[j * nc + c];
+            });
+    }
+    else
+    {
+        vector<int16_t> all(4096 * nc);
+        for (int i = 0; i < n; i += 4096)
+        {
+            const int m = std::min(4096, n - i);
+            check(drflac_read_pcm_frames_s16(f.get(), m, all.data()) == unsigned(m), "Short FLAC read");
+            for (int c = 0; c < nc; c++)
+                for (int j = 0; j < m; j++)
+                    l.word(c)[i + j] = all[j * nc + c];
+        }
     }
     bank.keep(s.levels, std::move(l));
     return s;
@@ -63,6 +73,7 @@ Sample wave(Bank& b, const string& path)
               (nc == 1 || nc == 2) && stride == nc * bits / 8 && rate >= 400 && rate <= 384000,
           "Unsupported WAV");
     int n = int(pcm.len / stride);
+    check(n > 0, "Empty WAV");
     Level l = b.room(n, nc, bits > 16);
     Sample s;
     s.rate = rate;
@@ -84,31 +95,40 @@ Sample wave(Bank& b, const string& path)
         }
     }
     Bytes bytes(4096 * stride);
-    for (int i = 0; i < n; i += 4096)
-    {
-        int m = std::min(4096, n - i);
-        f.read(pcm.pos + i * stride, bytes.data(), m * stride);
-        for (int c = 0; c < nc; c++)
-        {
-            auto p = bytes.data() + c * bits / 8;
-            for (int j = i; j < i + m; j++, p += stride)
-                if (bits == 8)
-                    l.word(c)[j] = int16_t((*p - 128) * 256);
-                else if (bits == 16)
-                    l.word(c)[j] = int16_t(s16(p));
-                else if (bits == 24)
-                    l.wide(c)[j] = (s16(p + 1) * 256 + p[0]) * (1.f / 8388608);
-                else if (code == 1)
-                    l.wide(c)[j] = int32_t(u32(p)) * (1.f / 2147483648.f);
-                else
+    if (bits > 16)
+        l.fill(
+            [&](int i, int m, float** to)
+            {
+                f.read(pcm.pos + i * stride, bytes.data(), m * stride);
+                for (int c = 0; c < nc; c++)
                 {
-                    float x;
-                    std::memcpy(&x, p, 4);
-                    check(std::isfinite(x) && std::abs(x) <= 16, "Invalid float WAV");
-                    l.wide(c)[j] = x;
+                    auto p = bytes.data() + c * bits / 8;
+                    for (int j = 0; j < m; j++, p += stride)
+                        if (bits == 24)
+                            to[c][j] = (s16(p + 1) * 256 + p[0]) * (1.f / 8388608);
+                        else if (code == 1)
+                            to[c][j] = int32_t(u32(p)) * (1.f / 2147483648.f);
+                        else
+                        {
+                            float x;
+                            std::memcpy(&x, p, 4);
+                            check(std::isfinite(x) && std::abs(x) <= 16, "Invalid float WAV");
+                            to[c][j] = x;
+                        }
                 }
+            });
+    else
+        for (int i = 0; i < n; i += 4096)
+        {
+            const int m = std::min(4096, n - i);
+            f.read(pcm.pos + i * stride, bytes.data(), m * stride);
+            for (int c = 0; c < nc; c++)
+            {
+                auto p = bytes.data() + c * bits / 8;
+                for (int j = i; j < i + m; j++, p += stride)
+                    l.word(c)[j] = bits == 8 ? int16_t((*p - 128) * 256) : int16_t(s16(p));
+            }
         }
-    }
     b.keep(s.levels, std::move(l));
     return s;
 }
@@ -192,13 +212,14 @@ struct Zone
     string sample;
     int mode = -1, swLo = 0, swHi = 127, swFirst = -1;
     // Levels and tunings that the enclosing headers add to the region's own.
-    float volume = 0, amplitude = 1, transpose = 0, fine = 0, wait = 0, cross = 0, offTime = .006f;
+    float volume = 0, amplitude = 1, transpose = 0, fine = 0, wait = 0, cross = 0, offTime = -1;
     enum
     {
+        Unsaid,
         Fast,
         Normal,
         Time
-    } off = Fast;
+    } off = Unsaid;
     std::array<float, Origins> moreVolume{}, moreAmplitude{{1, 1, 1}}, moreFine{};
     std::map<int, std::pair<float, float>> conditions;
     std::map<int, float> curve;
@@ -213,6 +234,9 @@ struct Parser
     string base, root, prefix, why;
     std::map<string, int> ids;
     std::map<string, string> places;
+    std::map<string, bool> houses;
+    vector<string> reading;
+    int tries = 0;
     std::map<string, string> defines;
     std::map<int, float> controllers{{7, 100}, {10, 64}, {11, 127}};
     size_t total = 0, opcodes = 0;
@@ -225,14 +249,17 @@ struct Parser
         auto i = base.find("/Samples/");
         if (i != string::npos)
             root = base.substr(0, i + 9);
+        reading.push_back(fullPath(path));
     }
     // Where a file that this one names is. Kits get moved, and some name their samples by a folder on the
     // computer they were made on. So a file that is not there is looked for by the last parts of its path,
     // as many as possible, in this folder and then in the ones around it. A bare name only counts here.
-    string search(string name)
+    // The text that comes before the name is a folder, but its last stroke is often left out.
+    string search(const string& before, const string& name)
     {
-        std::replace(name.begin(), name.end(), '\\', '/');
-        need(!name.empty(), "Missing SFZ file or sample");
+        vector<string> names{before + name};
+        if (!before.empty() && !strchr("/\\", before.back()))
+            names.push_back(before + '/' + name);
         const char* why = "Missing SFZ file or sample";
         string path;
         auto found = [&](const string& place)
@@ -246,57 +273,61 @@ struct Parser
             why = "Sample outside library";
             return false;
         };
-        if (name[0] != '/' && name.find(':') == string::npos && found(base + name))
-            return path;
-        vector<string> parts;
-        for (size_t at = 0; at < name.size();)
+        for (auto& text : names)
         {
-            const size_t next = std::min(name.find('/', at), name.size());
-            const string part = name.substr(at, next - at);
-            if (!part.empty() && part != "." && part != ".." && part.find(':') == string::npos)
-                parts.push_back(part);
-            at = next + 1;
+            std::replace(text.begin(), text.end(), '\\', '/');
+            if (!text.empty() && text[0] != '/' && text.find(':') == string::npos && found(base + text))
+                return path;
         }
-        for (size_t first = 0; first < parts.size(); first++)
+        for (const auto& text : names)
         {
-            string tail = parts[first];
-            for (size_t i = first + 1; i < parts.size(); i++)
-                tail += '/' + parts[i];
-            for (string folder = base;; folder = directory(folder.substr(0, folder.size() - 1)))
+            vector<string> parts;
+            for (size_t at = 0; at < text.size();)
             {
-                if (found(folder + tail))
-                    return path;
-                if (folder.size() <= root.size() || first + 1 == parts.size())
-                    break;
+                const size_t next = std::min(text.find('/', at), text.size());
+                const string part = text.substr(at, next - at);
+                if (!part.empty() && part != "." && part != ".." && part.find(':') == string::npos)
+                    parts.push_back(part);
+                at = next + 1;
+            }
+            for (size_t first = parts.size() - std::min<size_t>(parts.size(), 6); first < parts.size(); first++)
+            {
+                string tail = parts[first];
+                for (size_t i = first + 1; i < parts.size(); i++)
+                    tail += '/' + parts[i];
+                for (string folder = base;; folder = directory(folder.substr(0, folder.size() - 1)))
+                {
+                    // Thousands of lost files share a few folders. A file that nobody could want stops the search.
+                    const string place = folder + tail;
+                    const auto house = place.size() < 1024 && tries < 16384 ? houses.emplace(directory(place), false)
+                                                                            : std::make_pair(houses.end(), false);
+                    if (house.second)
+                    {
+                        struct stat st{};
+                        tries++;
+                        house.first->second = !stat(house.first->first.c_str(), &st) && S_ISDIR(st.st_mode);
+                    }
+                    if (house.first != houses.end() && house.first->second)
+                    {
+                        tries++;
+                        // An include is not in a file that is still being read.
+                        if (found(place) && std::find(reading.begin(), reading.end(), path) == reading.end())
+                            return path;
+                    }
+                    if (folder.size() <= root.size() || first + 1 == parts.size())
+                        break;
+                }
             }
         }
         throw Skip(why);
     }
-    string resolve(const string& folder, const string& name)
-    {
-        const auto known = places.emplace(folder + '\n' + name, "");
-        auto& path = known.first->second;
-        if (known.second)
-        {
-            // A folder is text that comes before the name, but its last stroke is often left out.
-            const bool open = !folder.empty() && !strchr("/\\", folder.back());
-            try
-            {
-                path = search(folder + name);
-            }
-            catch (const Skip&)
-            {
-                if (!open)
-                    throw;
-                path = search(folder + '/' + name);
-            }
-        }
-        need(!path.empty(), "Missing SFZ file or sample");
-        return path;
-    }
     int sample(const string& name)
     {
-        auto file = resolve(prefix, name);
+        const auto known = places.emplace(prefix + '\n' + name, "");
+        auto& file = known.first->second;
+        if (known.second)
+            file = search(prefix, name);
+        need(!file.empty(), "Missing SFZ file or sample");
         auto it = ids.find(file);
         if (it == ids.end())
         {
@@ -396,8 +427,10 @@ struct Parser
         r.tune = 100 * z.transpose + z.fine + fine;
         r.gain = gain(volume) * amplitude;
         r.delay += z.wait;
-        if (z.off != Zone::Fast)
-            r.offTime = z.off == Zone::Time ? z.offTime : -1;
+        if (z.off == Zone::Normal)
+            r.offTime = -1;
+        else if (z.off == Zone::Time || (z.off == Zone::Unsaid && z.offTime >= 0))
+            r.offTime = z.offTime < 0 ? .006f : z.offTime;
         if (!z.curve.empty())
         {
             // Straight lines from one stated velocity to the next, from silence at 0 up to 1 at 127.
@@ -684,8 +717,8 @@ struct Parser
             r.levelKey = val(-96, 12);
         else if (k == "amp_keycenter")
             r.levelCenter = std::max(0, key(x));
-        else if (controller(k, "amp_velcurve_") >= 0)
-            z.curve[std::min(controller(k, "amp_velcurve_"), 127)] = val(0, 1);
+        else if (const int point = controller(k, "amp_velcurve_"); point >= 0 && point < 128)
+            z.curve[point] = val(0, 1);
         else if (k == "cutoff")
             z.cutoff = val(0, 96000);
         else if (k == "resonance")
@@ -798,10 +831,12 @@ struct Parser
         if (line.rfind("#include", 0) == 0)
         {
             auto a = line.find('"'), d = line.rfind('"');
+            const size_t open = reading.size();
             try
             {
                 need(a != string::npos && a < d, "Bad SFZ include");
-                File part(resolve("", expand(line.substr(a + 1, d - a - 1))));
+                reading.push_back(search("", expand(line.substr(a + 1, d - a - 1))));
+                File part(reading.back());
                 parse(part, depth + 1);
             }
             catch (const Skip& e)
@@ -810,6 +845,7 @@ struct Parser
                 if (why.empty())
                     why = e.what();
             }
+            reading.resize(open);
         }
         else if (line.rfind("#define", 0) == 0)
         {

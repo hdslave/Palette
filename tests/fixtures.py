@@ -51,6 +51,10 @@ wave('Crest.wav',tone(75,147+2646)[147:],bits=16)
 (dir/'Missing.sfz').write_text('<region> sample=missing file.wav')
 (dir/'Loop.sfz').write_text('<region> sample=Tiny.wav loop_mode=loop_continuous loop_start=6 loop_end=2')
 (dir/'Escape.sfz').write_text('<region> sample=../../outside.wav')
+(dir/'../../outside.wav').write_bytes((dir/'Pure.wav').read_bytes())
+# Two sides in 16 bits, with no octaves prepared for higher keys, and a recording without a single frame.
+wave('Both.wav',tone(440),tone(660),16);(dir/'Both.sfz').write_text('<region> sample=Both.wav lokey=60 hikey=67 loop_mode=loop_continuous loop_start=0 loop_end=4409')
+wave('Empty.wav',[])
 (dir/'Bad.sfz').write_text('<region> sample=Tiny.wav ampeg_release=nan')
 # What real libraries hold beside the notes: none of it may cost the region that plays.
 (dir/'Plain.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_continuous loop_start=0 loop_end=4409')
@@ -67,6 +71,7 @@ wave('Crest.wav',tone(75,147+2646)[147:],bits=16)
 <region> sample=Pure.wav end=-1
 <region> sample=*silence key=$KEYS
 <region> sample=missing.wav
+<region> sample=Empty.wav
 <region> sample=Pure.wav key=$KEYS volume=99 ampeg_release=long loop_start=9000 loop_end=9100
 """)
 (dir/'Switch.sfz').write_text("""<global> sw_lokey=24 sw_hikey=25 sw_default=25 lokey=40
@@ -91,16 +96,27 @@ once=' loop_mode=loop_continuous loop_start=0 loop_end=4409'
 (dir/'Kit/Keys/Drive.sfz').write_text('<region> sample=C:\\Kits\\Shots\\Piano\\A4.wav'+once)
 (dir/'Kit/Keys/Folder.sfz').write_text('<control> default_path=../Shots/Piano\n<region> sample=A4.wav'+once)
 (dir/'Kit/Keys/Stray.sfz').write_text('<region> sample=Kits/Pure.wav')
+# As many folders as possible have to fit. A folder without its last stroke comes before a name that is close, and
+# a file never takes the place of one that it asks for.
+(dir/'Kit/Piano').mkdir(exist_ok=True);(dir/'Kit/Keys/Sub/Kick').mkdir(parents=True,exist_ok=True)
+for wrong in ('Kit/Piano/A4.wav','Kit/Keys/Kick1.wav'):(dir/wrong).write_bytes((dir/'Tiny.wav').read_bytes())
+(dir/'Kit/Keys/Sub/Kick/1.wav').write_bytes((dir/'Pure.wav').read_bytes())
+(dir/'Kit/Keys/Stroke.sfz').write_text('<control> default_path=Sub/Kick\n<region> sample=1.wav'+once)
+(dir/'Kit/Keys/Self.sfz').write_text('#include "Data/Self.sfz"\n<region> sample=../Shots/Piano/A4.wav'+once)
 # A loop that does not meet its own start, as it is and with a crossfade over the seam. Then one so short that all
 # of it is a crossfade.
-seam='<region> sample=Pure.wav loop_mode=loop_sustain ampeg_release=1 loop_start=1500 loop_end=3830'
+wave('Far.wav',tone(440,44100),bits=16)
+seam='<region> sample=Far.wav loop_mode=loop_sustain ampeg_release=1 loop_start=1500 loop_end=3830'
 (dir/'Seam.sfz').write_text(seam);(dir/'Cross.sfz').write_text(seam+' loop_crossfade=0.02')
-(dir/'Brief.sfz').write_text('<region> sample=Pure.wav loop_mode=loop_sustain ampeg_release=1 loop_start=1500 loop_end=1659 loop_crossfade=1')
-(dir/'Curve.sfz').write_text('<region> sample=Pure.wav'+once+' amp_velcurve_64=0.25 amp_velcurve_100=1 amp_keytrack=-1 amp_keycenter=60')
+for name,start,end in ('Brief',1525,1684),('Short',1530,1929),('Whole',2000,3930):
+    (dir/(name+'.sfz')).write_text(f'<region> sample=Far.wav loop_mode=loop_sustain ampeg_release=1 loop_start={start} loop_end={end} loop_crossfade=1')
+curve='<region> sample=Pure.wav'+once+' amp_velcurve_64=0.25 amp_velcurve_100=1 amp_velcurve_200=0'
+(dir/'Curve.sfz').write_text(curve+' amp_keytrack=-1 amp_keycenter=72');(dir/'Under.sfz').write_text(curve+' amp_veltrack=-100')
 # What ends a note that another group cuts off: nothing but a short fade, its own release, or a time of its own.
-end='<region> key=61 group=2 sample=Pure.wav volume=-120\n<region> key=60 group=1 off_by=2 loop_mode=one_shot ampeg_release=0.2 sample=Big.wav '
-(dir/'Fast.sfz').write_text(end);(dir/'Normal.sfz').write_text(end+'off_mode=normal')
-(dir/'Time.sfz').write_text(end+'off_time=0.4 off_mode=time')
+end='<region> key=61 group=2 sample=Pure.wav volume=-120\n<region> key=60 group=1 off_by=2 sample=Pure.wav loop_start=0 loop_end=4409 '
+for name,rest in dict(Fast='',Normal='ampeg_release=0.5 off_mode=normal',Time='ampeg_release=0.05 off_time=0.4 off_mode=time',
+                      Soon='ampeg_release=0.05 off_time=0.4',Now='off_time=0 off_mode=time').items():
+    (dir/(name+'.sfz')).write_text(end+'loop_mode=loop_continuous '+rest)
 # A fine recording that only fits in 16 bits a frame, and one that does not fit at all.
 def long(name,data,count,bits):
     head=pack('<HHIIHH',1,1,44100,44100*bits//8,bits//8,bits)
@@ -109,6 +125,10 @@ def long(name,data,count,bits):
 fine=b''.join(int(x*(1<<23)).to_bytes(3,'little',signed=True) for x in tone(440))*3000
 long('Big.wav',fine,len(fine),24);long('Huge.wav',b'',54_000_000,16)
 wave('Fine.wav',tone(440));(dir/'Fine.sfz').write_text('<region> sample=Fine.wav')
+# A long loop that needs the room of all that was read before it, the way round another loop included.
+long('Long.wav',b'',30_000_000,24)
+cross='<region> sample=Fine.wav hikey=72 loop_mode=loop_continuous loop_start=1500 loop_end=3830 loop_crossfade=0.02\n'
+(dir/'Room.sfz').write_text(cross);(dir/'Tight.sfz').write_text(cross+'<region> sample=Long.wav key=73 loop_mode=loop_continuous loop_start=5000000 loop_end=9399999 loop_crossfade=100')
 (dir/'Big.sfz').write_text('<region> sample=Big.wav key=60');(dir/'Huge.sfz').write_text('<region> sample=Huge.wav')
 streamed=bytearray((dir/'Pure.wav').read_bytes());streamed[4:8]=b'\xff'*4
 (dir/'Streamed.wav').write_bytes(streamed+b'\0\0\0')
@@ -178,3 +198,8 @@ if shutil.which('flac'):
         '--endian=little','--sign=signed','--channels=1','--bps=16','--sample-rate=44100',
         '-o',str(dir/'Sample.flac'),'-'],input=b''.join(pack('<h',int(x*32768)) for x in tone(440)),check=True)
     (dir/'Compressed.sfz').write_text('<region> sample=Sample.flac loop_mode=loop_continuous')
+    # Longer than would fit in floats.
+    subprocess.run(['flac','--silent','--force','--no-padding','--no-seektable','--force-raw-format',
+        '--endian=little','--sign=signed','--channels=1','--bps=16','--sample-rate=44100',
+        '-o',str(dir/'Long.flac'),'-'],input=bytes(26_000_000),check=True)
+    (dir/'Longest.sfz').write_text('<region> sample=Long.flac key=60')
