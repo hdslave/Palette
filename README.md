@@ -14,7 +14,7 @@ Tested on a Mac and under ARM emulation. Physical SP-16 testing is still pending
 
 ## Build
 
-* **SP-16** — Run `./build.sh` with Docker and an image that holds GCC 11.4 for the SP-16. sp16plugins has a [recipe](https://github.com/hdslave/sp16plugins/blob/main/toolchain/Dockerfile) for such an image. Set SP16_IMAGE to its name and DOCKER_CONTEXT to yours, which is colima by default. The wrapper builds ARMv7-A softfp with NEON, strips the module, checks symbol versions, exercises the stripped instrument under QEMU and packages the plug-in with its guide and licenses in dist/. Optionally place an ARM sp16plugins-check executable at build/sp16plugins-check for conformance testing.
+* **SP-16** — Run `./build.sh` with Docker and an image that holds GCC 11.4 for the SP-16. sp16plugins has a [recipe](https://github.com/PimpMySP16/sp16plugins/blob/main/toolchain/Dockerfile) for such an image. Set SP16_IMAGE to its name and DOCKER_CONTEXT to yours, which is colima by default. The wrapper builds ARMv7-A softfp with NEON, strips the module, checks symbol versions, exercises the stripped instrument under QEMU and packages the plug-in with its guide and licenses in dist/. Optionally place an ARM sp16plugins-check executable at build/sp16plugins-check for conformance testing.
 * **Desktop** — Use CMake 3.16+, Python 3.8+ and a C++17 compiler. The macOS product is a bundle and the Linux product is a shared object. This instrument uses the sixteen screen extension in DriftOS. A generic CLAP host may show only the parameters.
 
 ```sh
